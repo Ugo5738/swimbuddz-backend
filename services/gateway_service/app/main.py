@@ -796,9 +796,7 @@ def create_app() -> FastAPI:
     )
     async def proxy_sales_agent(path: str, request: Request):
         """Proxy all /api/v1/sales-agent/* requests to sales agent harness service."""
-        return await proxy_request(
-            clients.sales_agent_client, f"/{path}", request
-        )
+        return await proxy_request(clients.sales_agent_client, f"/{path}", request)
 
     # ==================================================================
     # WEATHER SERVICE PROXY

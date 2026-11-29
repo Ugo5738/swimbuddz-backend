@@ -38,7 +38,9 @@ async def subscribe_account(
 
 def main() -> None:
     settings = get_settings()
-    parser = argparse.ArgumentParser(description="Subscribe an IG account to Meta webhooks.")
+    parser = argparse.ArgumentParser(
+        description="Subscribe an IG account to Meta webhooks."
+    )
     parser.add_argument(
         "--account-id",
         default=getattr(settings, "SWIMBUDDZ_IG_ACCOUNT_ID", ""),
@@ -62,7 +64,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     if not args.account_id or not args.access_token:
-        raise SystemExit("Both --account-id and --access-token (or env vars) are required.")
+        raise SystemExit(
+            "Both --account-id and --access-token (or env vars) are required."
+        )
     asyncio.run(
         subscribe_account(
             account_id=args.account_id,

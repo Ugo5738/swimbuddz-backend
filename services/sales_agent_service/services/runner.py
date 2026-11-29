@@ -70,13 +70,43 @@ def infer_candidate_intents(inbound_text: str, facts: dict[str, Any]) -> list[st
     """Fast deterministic intent pre-classifier for progressive skill loading."""
     low = (inbound_text or "").lower()
     intents: list[str] = []
-    if any(k in low for k in ("expensive", "discount", "cheap", "1 month", "one month", "installment", "price", "cost", "how much")):
+    if any(
+        k in low
+        for k in (
+            "expensive",
+            "discount",
+            "cheap",
+            "1 month",
+            "one month",
+            "installment",
+            "price",
+            "cost",
+            "how much",
+        )
+    ):
         intents.append("pricing_objection")
-    if any(k in low for k in ("club", "25m", "tread", "pod", "weekly swim", "assessment")):
+    if any(
+        k in low for k in ("club", "25m", "tread", "pod", "weekly swim", "assessment")
+    ):
         intents.append("club_sales")
-    if any(k in low for k in ("beginner", "learn", "academy", "cohort", "afraid", "fear", "lessons", "classes")):
+    if any(
+        k in low
+        for k in (
+            "beginner",
+            "learn",
+            "academy",
+            "cohort",
+            "afraid",
+            "fear",
+            "lessons",
+            "classes",
+        )
+    ):
         intents.append("academy_sales")
-    if any(k in low for k in ("transfer", "receipt", "paid", "refund", "complaint", "corporate")):
+    if any(
+        k in low
+        for k in ("transfer", "receipt", "paid", "refund", "complaint", "corporate")
+    ):
         intents.append("escalation_and_safety")
     if not facts.get("location") or not facts.get("swim_level"):
         intents.append("qualification")
@@ -98,7 +128,10 @@ _TOOL_SCHEMAS = [
                         "type": "string",
                         "description": "Optional Lagos area (e.g. mainland, yaba, ikeja, festac, victoria island, ikoyi).",
                     },
-                    "level": {"type": "string", "description": "Optional skill level (e.g. beginner)."},
+                    "level": {
+                        "type": "string",
+                        "description": "Optional skill level (e.g. beginner).",
+                    },
                 },
             },
         },
@@ -111,7 +144,10 @@ _TOOL_SCHEMAS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "location": {"type": "string", "description": "Optional area filter."},
+                    "location": {
+                        "type": "string",
+                        "description": "Optional area filter.",
+                    },
                 },
             },
         },
@@ -207,7 +243,9 @@ def _extract_location_hint(text: str, facts: dict[str, Any]) -> Optional[str]:
 def _parse_structured_reply(raw_text: str, fallback_intent: str) -> dict[str, Any]:
     cleaned = (raw_text or "").strip()
     if cleaned.startswith("```"):
-        lines = [line for line in cleaned.splitlines() if not line.strip().startswith("```")]
+        lines = [
+            line for line in cleaned.splitlines() if not line.strip().startswith("```")
+        ]
         cleaned = "\n".join(lines).strip()
     try:
         parsed = json.loads(cleaned)
@@ -216,7 +254,8 @@ def _parse_structured_reply(raw_text: str, fallback_intent: str) -> dict[str, An
     except Exception:
         pass
     return {
-        "reply": cleaned or "Thanks for reaching out! Could you share which area of Lagos you're closest to and whether you're learning from scratch or already comfortable swimming?",
+        "reply": cleaned
+        or "Thanks for reaching out! Could you share which area of Lagos you're closest to and whether you're learning from scratch or already comfortable swimming?",
         "intent": fallback_intent,
         "confidence": 0.72,
         "reasoning": "plain_text_fallback",
@@ -262,7 +301,9 @@ class LiteLLMAgentRunner:
                 level=arguments.get("level"),
             )
         if name == "get_club_overview":
-            return await tool_provider.get_club_overview(location=arguments.get("location"))
+            return await tool_provider.get_club_overview(
+                location=arguments.get("location")
+            )
         if name == "generate_tracked_link":
             return await tool_provider.generate_tracked_link(
                 destination=str(arguments.get("destination") or "academy_programs")
@@ -300,7 +341,13 @@ class LiteLLMAgentRunner:
             escalation_requested = True
             escalation_reason = "possible_payment_proof"
             link = await tool_provider.generate_tracked_link(destination="billing")
-            tools_called.append({"name": "generate_tracked_link", "arguments": {"destination": "billing"}, "result": link})
+            tools_called.append(
+                {
+                    "name": "generate_tracked_link",
+                    "arguments": {"destination": "billing"},
+                    "result": link,
+                }
+            )
             reply = (
                 "Thank you for sending that over! Our admin team verifies all bank transfers "
                 "directly against bank credit before confirming enrollment — I've flagged this "
@@ -310,9 +357,23 @@ class LiteLLMAgentRunner:
             conf = 0.90
         elif "club" in low:
             club = await tool_provider.get_club_overview(location=loc)
-            link = await tool_provider.generate_tracked_link(destination="club_readiness")
-            tools_called.append({"name": "get_club_overview", "arguments": {"location": loc}, "result": club})
-            tools_called.append({"name": "generate_tracked_link", "arguments": {"destination": "club_readiness"}, "result": link})
+            link = await tool_provider.generate_tracked_link(
+                destination="club_readiness"
+            )
+            tools_called.append(
+                {
+                    "name": "get_club_overview",
+                    "arguments": {"location": loc},
+                    "result": club,
+                }
+            )
+            tools_called.append(
+                {
+                    "name": "generate_tracked_link",
+                    "arguments": {"destination": "club_readiness"},
+                    "result": link,
+                }
+            )
             extracted_facts["goal"] = "club"
             reply = (
                 "Love that you're keen on SwimBuddz Club! For everyone's safety, Club swimmers "
@@ -322,9 +383,17 @@ class LiteLLMAgentRunner:
             )
             intent = "club_sales"
             conf = 0.88
-        elif any(k in low for k in ("discount", "expensive", "110k", "one month", "1 month")):
+        elif any(
+            k in low for k in ("discount", "expensive", "110k", "one month", "1 month")
+        ):
             cohorts = await tool_provider.get_live_academy_cohorts(location=loc)
-            tools_called.append({"name": "get_live_academy_cohorts", "arguments": {"location": loc}, "result": cohorts})
+            tools_called.append(
+                {
+                    "name": "get_live_academy_cohorts",
+                    "arguments": {"location": loc},
+                    "result": cohorts,
+                }
+            )
             if "month" in low:
                 reply = (
                     "Totally get wanting to make fast progress! Is the 1-month preference mainly "
@@ -345,9 +414,23 @@ class LiteLLMAgentRunner:
             conf = 0.84
         else:
             cohorts = await tool_provider.get_live_academy_cohorts(location=loc)
-            link = await tool_provider.generate_tracked_link(destination="academy_programs")
-            tools_called.append({"name": "get_live_academy_cohorts", "arguments": {"location": loc}, "result": cohorts})
-            tools_called.append({"name": "generate_tracked_link", "arguments": {"destination": "academy_programs"}, "result": link})
+            link = await tool_provider.generate_tracked_link(
+                destination="academy_programs"
+            )
+            tools_called.append(
+                {
+                    "name": "get_live_academy_cohorts",
+                    "arguments": {"location": loc},
+                    "result": cohorts,
+                }
+            )
+            tools_called.append(
+                {
+                    "name": "generate_tracked_link",
+                    "arguments": {"destination": "academy_programs"},
+                    "result": link,
+                }
+            )
             first = (cohorts.get("cohorts") or [{}])[0]
             tuition = first.get("tuition_ngn")
             loc_label = first.get("location") or "Lagos"
@@ -460,7 +543,9 @@ class LiteLLMAgentRunner:
                     }
                 )
 
-        fallback_intent = infer_candidate_intents(ctx.inbound_text, ctx.prospect_facts)[0]
+        fallback_intent = infer_candidate_intents(ctx.inbound_text, ctx.prospect_facts)[
+            0
+        ]
         parsed = _parse_structured_reply(final_content, fallback_intent)
         elapsed_ms = int((time.monotonic() - start) * 1000)
 

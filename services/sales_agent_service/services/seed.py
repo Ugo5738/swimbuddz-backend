@@ -17,7 +17,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills" / "swimbuddz"
-_EVALS_FILE = Path(__file__).resolve().parents[1] / "evals" / "sample_swimbuddz_cases.jsonl"
+_EVALS_FILE = (
+    Path(__file__).resolve().parents[1] / "evals" / "sample_swimbuddz_cases.jsonl"
+)
 
 _STARTER_SKILL_META = [
     {
@@ -80,8 +82,12 @@ async def ensure_default_swimbuddz_tenant(db: AsyncSession) -> SalesTenant:
             name="SwimBuddz",
             is_active=True,
             tool_adapter="swimbuddz_http",
-            tool_base_url=(getattr(settings, "GATEWAY_URL", "") or "http://gateway-service:8000"),
-            public_web_url=(getattr(settings, "FRONTEND_URL", "") or "https://swimbuddz.com"),
+            tool_base_url=(
+                getattr(settings, "GATEWAY_URL", "") or "http://gateway-service:8000"
+            ),
+            public_web_url=(
+                getattr(settings, "FRONTEND_URL", "") or "https://swimbuddz.com"
+            ),
             autonomy_mode="copilot",
             auto_send_intents_json=["qualification", "general_inquiry"],
             auto_send_min_confidence=0.90,
@@ -90,9 +96,13 @@ async def ensure_default_swimbuddz_tenant(db: AsyncSession) -> SalesTenant:
             debounce_seconds=int(getattr(settings, "SALES_AGENT_DEBOUNCE_SECONDS", 5)),
             alert_emails_json=alert_emails,
             email_alerts_enabled=True,
-            telegram_enabled=bool(getattr(settings, "SALES_AGENT_TELEGRAM_ENABLED", False)),
+            telegram_enabled=bool(
+                getattr(settings, "SALES_AGENT_TELEGRAM_ENABLED", False)
+            ),
             telegram_chat_id=(getattr(settings, "TELEGRAM_CHAT_ID", "") or None),
-            n8n_webhook_url=(getattr(settings, "SALES_AGENT_N8N_WEBHOOK_URL", "") or None),
+            n8n_webhook_url=(
+                getattr(settings, "SALES_AGENT_N8N_WEBHOOK_URL", "") or None
+            ),
         )
         db.add(tenant)
         await db.flush()
@@ -133,7 +143,9 @@ async def ensure_default_swimbuddz_tenant(db: AsyncSession) -> SalesTenant:
                     external_account_id=ig_account_id,
                     handle="@swimbuddz",
                     display_name="SwimBuddz Instagram",
-                    access_token=(getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or None),
+                    access_token=(
+                        getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or None
+                    ),
                     is_active=True,
                 )
             )
@@ -149,7 +161,11 @@ async def ensure_default_swimbuddz_tenant(db: AsyncSession) -> SalesTenant:
         if existing_skill is not None:
             continue
         skill_path = _SKILLS_DIR / meta["filename"]
-        body = skill_path.read_text(encoding="utf-8") if skill_path.exists() else f"# {meta['title']}\n"
+        body = (
+            skill_path.read_text(encoding="utf-8")
+            if skill_path.exists()
+            else f"# {meta['title']}\n"
+        )
         skill = Skill(
             tenant_id=tenant.id,
             slug=meta["slug"],

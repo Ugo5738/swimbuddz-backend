@@ -123,7 +123,11 @@ async def _resolve_channel_and_tenant(
     if channel is None:
         # Fallback: match sole active tenant & auto-register channel on first webhook
         tenants = list(
-            (await db.scalars(select(SalesTenant).where(SalesTenant.is_active.is_(True)).limit(2))).all()
+            (
+                await db.scalars(
+                    select(SalesTenant).where(SalesTenant.is_active.is_(True)).limit(2)
+                )
+            ).all()
         )
         if len(tenants) != 1:
             logger.warning(
@@ -253,7 +257,9 @@ async def ingest_normalized_event(
         conv.human_takeover_until = now + timedelta(
             minutes=tenant.human_takeover_cooldown_minutes
         )
-        conv.last_message_preview = (event.text or f"[{event.media_type or 'media'}]")[:280]
+        conv.last_message_preview = (event.text or f"[{event.media_type or 'media'}]")[
+            :280
+        ]
         await db.commit()
         return {
             "status": "human_takeover_recorded",
@@ -335,10 +341,9 @@ async def _dispatch_outbound_reply(
 
     if channel.platform == "instagram":
         settings = get_settings()
-        token = (
-            (channel.access_token or "").strip()
-            or (getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or "").strip()
-        )
+        token = (channel.access_token or "").strip() or (
+            getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or ""
+        ).strip()
         if not token:
             return None, "Instagram access token is not configured for this channel."
         try:
@@ -365,20 +370,30 @@ async def process_conversation_turn(
 ) -> Optional[DraftReply]:
     """Coalesce unprocessed inbound messages, run the harness + policy gate, and draft or send."""
     if expected_generation is not None:
-        if not await is_latest_burst_generation(str(conversation_id), expected_generation):
-            logger.info("Skipping stale debounced turn for conversation %s", conversation_id)
+        if not await is_latest_burst_generation(
+            str(conversation_id), expected_generation
+        ):
+            logger.info(
+                "Skipping stale debounced turn for conversation %s", conversation_id
+            )
             return None
 
     lock_token = await acquire_conversation_lock(str(conversation_id))
     if lock_token is None:
-        logger.info("Conversation %s locked by another worker; skipping", conversation_id)
+        logger.info(
+            "Conversation %s locked by another worker; skipping", conversation_id
+        )
         return None
 
     try:
-        conv = await db.scalar(select(Conversation).where(Conversation.id == conversation_id))
+        conv = await db.scalar(
+            select(Conversation).where(Conversation.id == conversation_id)
+        )
         if conv is None:
             return None
-        tenant = await db.scalar(select(SalesTenant).where(SalesTenant.id == conv.tenant_id))
+        tenant = await db.scalar(
+            select(SalesTenant).where(SalesTenant.id == conv.tenant_id)
+        )
         if tenant is None or not tenant.is_active:
             return None
 
@@ -585,8 +600,12 @@ async def process_conversation_turn(
         await db.commit()
 
         # Post-commit side effects: operator alerts & self-hosted n8n event webhook
-        prospect_label = prospect.handle or prospect.display_name or prospect.external_user_id
-        review_url = f"{tenant.public_web_url.rstrip('/')}/admin/sales-agent?draft={draft.id}"
+        prospect_label = (
+            prospect.handle or prospect.display_name or prospect.external_user_id
+        )
+        review_url = (
+            f"{tenant.public_web_url.rstrip('/')}/admin/sales-agent?draft={draft.id}"
+        )
 
         if draft.approval_status == "pending":
             sent_any = False
@@ -622,7 +641,11 @@ async def process_conversation_turn(
         event_name = (
             "escalation.triggered"
             if proposal.escalation_requested or policy.flags
-            else ("draft.auto_sent" if draft.approval_status == "auto_sent" else "draft.created")
+            else (
+                "draft.auto_sent"
+                if draft.approval_status == "auto_sent"
+                else "draft.created"
+            )
         )
         await emit_n8n_event(
             webhook_url=tenant.n8n_webhook_url,
@@ -665,13 +688,19 @@ async def approve_and_send_draft(
     if draft is None:
         raise ValueError("Draft not found")
     if draft.approval_status not in {"pending", "send_failed"}:
-        raise ValueError(f"Draft cannot be approved from status '{draft.approval_status}'")
+        raise ValueError(
+            f"Draft cannot be approved from status '{draft.approval_status}'"
+        )
 
-    conv = await db.scalar(select(Conversation).where(Conversation.id == draft.conversation_id))
+    conv = await db.scalar(
+        select(Conversation).where(Conversation.id == draft.conversation_id)
+    )
     if conv is None:
         raise ValueError("Conversation not found")
 
-    final_text = (edited_text if edited_text is not None else draft.proposed_text).strip()
+    final_text = (
+        edited_text if edited_text is not None else draft.proposed_text
+    ).strip()
     if not final_text:
         raise ValueError("Reply text cannot be empty")
     was_edited = final_text != draft.proposed_text.strip()
@@ -716,7 +745,10 @@ async def approve_and_send_draft(
             (
                 await db.scalars(
                     select(Message)
-                    .where(Message.conversation_id == conv.id, Message.direction == "inbound")
+                    .where(
+                        Message.conversation_id == conv.id,
+                        Message.direction == "inbound",
+                    )
                     .order_by(Message.created_at.desc())
                     .limit(1)
                 )
@@ -731,7 +763,9 @@ async def approve_and_send_draft(
                 category=draft.intent,
                 prospect_message=prospect_msg or "",
                 context_facts_json=dict(conv.prospect.facts_json or {}),
-                expected_behaviors_json=[owner_edit_reason] if owner_edit_reason else [],
+                expected_behaviors_json=[owner_edit_reason]
+                if owner_edit_reason
+                else [],
                 forbidden_behaviors_json=[],
                 reference_reply=final_text,
             )
@@ -782,7 +816,9 @@ async def reject_draft(
     draft.reviewed_at = utc_now()
     draft.owner_edit_reason = reason
 
-    conv = await db.scalar(select(Conversation).where(Conversation.id == draft.conversation_id))
+    conv = await db.scalar(
+        select(Conversation).where(Conversation.id == draft.conversation_id)
+    )
     if conv is not None:
         if pause_ai_minutes and pause_ai_minutes > 0:
             conv.status = "human_takeover"

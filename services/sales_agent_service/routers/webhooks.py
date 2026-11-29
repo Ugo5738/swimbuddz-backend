@@ -33,7 +33,9 @@ async def verify_meta_webhook(
     hub_challenge: Optional[str] = Query(default=None, alias="hub.challenge"),
 ) -> PlainTextResponse:
     """Meta Developer App webhook verification handshake (`GET`)."""
-    expected_token = (getattr(get_settings(), "META_WEBHOOK_VERIFY_TOKEN", "") or "").strip()
+    expected_token = (
+        getattr(get_settings(), "META_WEBHOOK_VERIFY_TOKEN", "") or ""
+    ).strip()
     if not expected_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

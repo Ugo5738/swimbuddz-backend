@@ -144,12 +144,15 @@ def test_meta_webhook_get_challenge_and_invalid_post():
     fake_settings.META_WEBHOOK_VERIFY_TOKEN = "verify_secret_abc"
     fake_settings.META_APP_SECRET = "app_secret_xyz"
 
-    with patch(
-        "services.sales_agent_service.routers.webhooks.get_settings",
-        return_value=fake_settings,
-    ), patch(
-        "services.sales_agent_service.services.meta_client.get_settings",
-        return_value=fake_settings,
+    with (
+        patch(
+            "services.sales_agent_service.routers.webhooks.get_settings",
+            return_value=fake_settings,
+        ),
+        patch(
+            "services.sales_agent_service.services.meta_client.get_settings",
+            return_value=fake_settings,
+        ),
     ):
         ok = client.get(
             "/webhooks/meta",
@@ -249,7 +252,12 @@ def test_policy_gate_blocks_wrong_location_price_and_discounts():
         intent="academy_sales",
         confidence=0.95,
         prospect_facts={"location": "victoria_island"},
-        tools_called=[{"name": "get_live_academy_cohorts", "result": {"allowed_prices_ngn": [240000]}}],
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {"allowed_prices_ngn": [240000]},
+            }
+        ],
         autonomy_mode="selective_auto",
         auto_send_intents=["academy_sales"],
         auto_send_min_confidence=0.80,
@@ -300,7 +308,12 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
         intent="academy_sales",
         confidence=0.94,
         prospect_facts={"location": "victoria_island"},
-        tools_called=[{"name": "get_live_academy_cohorts", "result": {"allowed_prices_ngn": [240000]}}],
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {"allowed_prices_ngn": [240000]},
+            }
+        ],
         autonomy_mode="copilot",
         auto_send_intents=["academy_sales"],
         auto_send_min_confidence=0.85,
@@ -316,7 +329,12 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
         intent="academy_sales",
         confidence=0.94,
         prospect_facts={"location": "victoria_island"},
-        tools_called=[{"name": "get_live_academy_cohorts", "result": {"allowed_prices_ngn": [240000]}}],
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {"allowed_prices_ngn": [240000]},
+            }
+        ],
         autonomy_mode="selective_auto",
         auto_send_intents=["academy_sales"],
         auto_send_min_confidence=0.85,
@@ -333,7 +351,12 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
         intent="academy_sales",
         confidence=0.94,
         prospect_facts={"location": "victoria_island"},
-        tools_called=[{"name": "get_live_academy_cohorts", "result": {"allowed_prices_ngn": [240000]}}],
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {"allowed_prices_ngn": [240000]},
+            }
+        ],
         autonomy_mode="selective_auto",
         auto_send_intents=["academy_sales"],
         auto_send_min_confidence=0.85,
@@ -349,7 +372,9 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
 @pytest.mark.asyncio
 async def test_burst_debouncer_tracks_latest_generation():
     conv_id = str(uuid.uuid4())
-    with patch("services.sales_agent_service.services.debouncer._get_redis", return_value=None):
+    with patch(
+        "services.sales_agent_service.services.debouncer._get_redis", return_value=None
+    ):
         t1 = await register_burst_generation(conv_id)
         t2 = await register_burst_generation(conv_id)
         assert await is_latest_burst_generation(conv_id, t1) is False
@@ -357,7 +382,9 @@ async def test_burst_debouncer_tracks_latest_generation():
 
 
 @pytest.mark.asyncio
-async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(sa_db: AsyncSession):
+async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(
+    sa_db: AsyncSession,
+):
     tenant = await ensure_default_swimbuddz_tenant(sa_db)
     tenant.tool_base_url = ""  # Use canonical fallback offline
     tenant.email_alerts_enabled = True
@@ -367,7 +394,8 @@ async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(sa_db:
 
     sim_channel = await sa_db.scalar(
         select(ChannelAccount).where(
-            ChannelAccount.tenant_id == tenant.id, ChannelAccount.platform == "simulator"
+            ChannelAccount.tenant_id == tenant.id,
+            ChannelAccount.platform == "simulator",
         )
     )
     assert sim_channel is not None
@@ -384,25 +412,31 @@ async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(sa_db:
         is_echo=False,
     )
 
-    with patch(
-        "services.sales_agent_service.services.runner._has_any_llm_key",
-        return_value=False,
-    ), patch(
-        "services.sales_agent_service.services.debouncer._get_redis",
-        return_value=None,
-    ), patch(
-        "services.sales_agent_service.services.harness.send_email_draft_alert",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as mock_email, patch(
-        "services.sales_agent_service.services.harness.send_telegram_draft_alert",
-        new_callable=AsyncMock,
-        return_value=False,
-    ) as mock_tg, patch(
-        "services.sales_agent_service.services.harness.emit_n8n_event",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as mock_n8n:
+    with (
+        patch(
+            "services.sales_agent_service.services.runner._has_any_llm_key",
+            return_value=False,
+        ),
+        patch(
+            "services.sales_agent_service.services.debouncer._get_redis",
+            return_value=None,
+        ),
+        patch(
+            "services.sales_agent_service.services.harness.send_email_draft_alert",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as mock_email,
+        patch(
+            "services.sales_agent_service.services.harness.send_telegram_draft_alert",
+            new_callable=AsyncMock,
+            return_value=False,
+        ) as mock_tg,
+        patch(
+            "services.sales_agent_service.services.harness.emit_n8n_event",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as mock_n8n,
+    ):
         res = await ingest_normalized_event(
             sa_db, event, process_immediately_if_no_worker=True
         )
@@ -474,7 +508,9 @@ async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(sa_db:
         assert paused["status"] == "paused_human_takeover"
 
         # Run full offline Eval Suite against seeded + promoted SwimBuddz golden cases
-        eval_run = await run_tenant_eval_suite(sa_db, tenant=tenant, created_by="pytest")
+        eval_run = await run_tenant_eval_suite(
+            sa_db, tenant=tenant, created_by="pytest"
+        )
         assert eval_run.status == "completed"
         assert eval_run.total_cases >= 6
         assert eval_run.pass_rate == 100.0
@@ -510,7 +546,9 @@ async def test_telegram_stays_dormant_by_default_and_fires_when_enabled():
 
         # Fires cleanly once enabled
         mock_resp = MagicMock(status_code=200)
-        with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+        with patch(
+            "httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_post:
             sent_active = await send_telegram_draft_alert(
                 tenant_telegram_enabled=True,
                 chat_id="99999",
@@ -533,10 +571,15 @@ async def test_n8n_event_emitter_signs_payload_with_hmac():
     fake_settings.SALES_AGENT_N8N_WEBHOOK_SECRET = "n8n_super_secret"
 
     mock_resp = MagicMock(status_code=200)
-    with patch(
-        "services.sales_agent_service.services.notifications.get_settings",
-        return_value=fake_settings,
-    ), patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+    with (
+        patch(
+            "services.sales_agent_service.services.notifications.get_settings",
+            return_value=fake_settings,
+        ),
+        patch(
+            "httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_post,
+    ):
         ok = await emit_n8n_event(
             webhook_url="https://n8n.swimbuddz.com/webhook/sales-agent",
             event_type="draft.created",
@@ -547,7 +590,9 @@ async def test_n8n_event_emitter_signs_payload_with_hmac():
         _, kwargs = mock_post.call_args
         raw = kwargs["content"]
         sig_header = kwargs["headers"]["X-Sales-Agent-Signature-256"]
-        expected = "sha256=" + hmac.new(b"n8n_super_secret", raw, hashlib.sha256).hexdigest()
+        expected = (
+            "sha256=" + hmac.new(b"n8n_super_secret", raw, hashlib.sha256).hexdigest()
+        )
         assert sig_header == expected
 
 
@@ -570,7 +615,9 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
             intent="academy_sales",
             confidence=0.9,
             skills_used=[{"slug": "academy_sales", "version": 1}],
-            tools_called=[{"name": "get_live_academy_cohorts", "arguments": {}, "result": {}}],
+            tools_called=[
+                {"name": "get_live_academy_cohorts", "arguments": {}, "result": {}}
+            ],
             policy_flags=[],
             prompt_tokens=120,
             completion_tokens=45,
@@ -593,7 +640,9 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
             comment="Shortened closing",
         )
 
-    s_base = MagicMock(LANGFUSE_BASE_URL="https://us.cloud.langfuse.com", LANGFUSE_HOST="")
+    s_base = MagicMock(
+        LANGFUSE_BASE_URL="https://us.cloud.langfuse.com", LANGFUSE_HOST=""
+    )
     with patch(
         "services.sales_agent_service.services.observability.get_settings",
         return_value=s_base,

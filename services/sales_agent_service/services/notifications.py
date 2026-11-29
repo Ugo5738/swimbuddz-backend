@@ -153,7 +153,9 @@ async def send_telegram_draft_alert(
     token = (getattr(settings, "TELEGRAM_BOT_TOKEN", "") or "").strip()
     target_chat = (chat_id or getattr(settings, "TELEGRAM_CHAT_ID", "") or "").strip()
     if not token or not target_chat:
-        logger.info("Telegram alert enabled but TELEGRAM_BOT_TOKEN or chat_id missing; skipping")
+        logger.info(
+            "Telegram alert enabled but TELEGRAM_BOT_TOKEN or chat_id missing; skipping"
+        )
         return False
 
     flags_line = f"\n⚠️ Flags: {', '.join(policy_flags)}" if policy_flags else ""
@@ -179,7 +181,11 @@ async def send_telegram_draft_alert(
             )
             if resp.status_code == 200:
                 return True
-            logger.warning("Telegram sendMessage failed (%s): %s", resp.status_code, resp.text[:200])
+            logger.warning(
+                "Telegram sendMessage failed (%s): %s",
+                resp.status_code,
+                resp.text[:200],
+            )
             return False
     except Exception as exc:
         logger.warning("Telegram alert error: %s", exc)
@@ -195,10 +201,9 @@ async def emit_n8n_event(
 ) -> bool:
     """Emit a signed JSON domain event to self-hosted n8n Community Edition."""
     settings = get_settings()
-    target = (
-        (webhook_url or "").strip()
-        or (getattr(settings, "SALES_AGENT_N8N_WEBHOOK_URL", "") or "").strip()
-    )
+    target = (webhook_url or "").strip() or (
+        getattr(settings, "SALES_AGENT_N8N_WEBHOOK_URL", "") or ""
+    ).strip()
     if not target:
         return False
 
@@ -223,7 +228,12 @@ async def emit_n8n_event(
             resp = await client.post(target, content=raw_body, headers=headers)
             if resp.status_code < 400:
                 return True
-            logger.warning("n8n webhook %s failed (%s): %s", target, resp.status_code, resp.text[:200])
+            logger.warning(
+                "n8n webhook %s failed (%s): %s",
+                target,
+                resp.status_code,
+                resp.text[:200],
+            )
             return False
     except Exception as exc:
         logger.warning("n8n webhook %s unreachable: %s", target, exc)

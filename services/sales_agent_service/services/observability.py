@@ -60,7 +60,9 @@ def get_langfuse_client() -> Any:
         )
         logger.info("Langfuse observability initialized (host=%s)", host)
     except Exception as exc:
-        logger.warning("Langfuse init failed; continuing without remote traces: %s", exc)
+        logger.warning(
+            "Langfuse init failed; continuing without remote traces: %s", exc
+        )
         _LANGFUSE_CLIENT = None
     return _LANGFUSE_CLIENT
 
@@ -108,7 +110,11 @@ def record_turn_trace(
                 "latency_ms": latency_ms,
             },
             tags=[f"tenant:{tenant_slug}", f"intent:{intent}"]
-            + ([f"flag:{f}" for f in policy_flags[:4]] if policy_flags else ["policy:clean"]),
+            + (
+                [f"flag:{f}" for f in policy_flags[:4]]
+                if policy_flags
+                else ["policy:clean"]
+            ),
         )
         for tool in tools_called:
             trace.span(

@@ -40,7 +40,9 @@ async def resolve_active_tenant(
                 detail=f"{TENANT_ID_HEADER} must be a valid UUID.",
             ) from exc
         tenant = await db.scalar(
-            select(SalesTenant).where(SalesTenant.id == tid, SalesTenant.is_active.is_(True))
+            select(SalesTenant).where(
+                SalesTenant.id == tid, SalesTenant.is_active.is_(True)
+            )
         )
         if not tenant:
             raise HTTPException(status_code=404, detail="Sales Agent tenant not found.")
@@ -57,7 +59,9 @@ async def resolve_active_tenant(
             raise HTTPException(status_code=404, detail="Sales Agent tenant not found.")
         return tenant
 
-    env_default = (getattr(get_settings(), "SALES_AGENT_DEFAULT_TENANT_ID", "") or "").strip()
+    env_default = (
+        getattr(get_settings(), "SALES_AGENT_DEFAULT_TENANT_ID", "") or ""
+    ).strip()
     if env_default:
         try:
             tid = uuid.UUID(env_default)
@@ -72,12 +76,18 @@ async def resolve_active_tenant(
             pass
 
     tenants = list(
-        (await db.scalars(select(SalesTenant).where(SalesTenant.is_active.is_(True)).limit(2))).all()
+        (
+            await db.scalars(
+                select(SalesTenant).where(SalesTenant.is_active.is_(True)).limit(2)
+            )
+        ).all()
     )
     if len(tenants) == 1:
         return tenants[0]
     if len(tenants) == 0:
-        from services.sales_agent_service.services.seed import ensure_default_swimbuddz_tenant
+        from services.sales_agent_service.services.seed import (
+            ensure_default_swimbuddz_tenant,
+        )
 
         tenant = await ensure_default_swimbuddz_tenant(db)
         await db.commit()

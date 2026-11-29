@@ -39,7 +39,9 @@ class SalesTenant(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    slug: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    slug: Mapped[str] = mapped_column(
+        String(80), unique=True, nullable=False, index=True
+    )
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
@@ -103,16 +105,23 @@ class SalesOperator(Base):
 
     __tablename__ = "sa_operators"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "external_auth_id", name="uq_sa_operator_tenant_auth"),
+        UniqueConstraint(
+            "tenant_id", "external_auth_id", name="uq_sa_operator_tenant_auth"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
-    external_auth_id: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    external_auth_id: Mapped[str] = mapped_column(
+        String(160), nullable=False, index=True
+    )
     email: Mapped[str] = mapped_column(String(255), nullable=False)
     display_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     role: Mapped[str] = mapped_column(String(32), nullable=False, default="owner")
@@ -127,17 +136,24 @@ class ChannelAccount(Base):
 
     __tablename__ = "sa_channel_accounts"
     __table_args__ = (
-        UniqueConstraint("platform", "external_account_id", name="uq_sa_channel_platform_ext"),
+        UniqueConstraint(
+            "platform", "external_account_id", name="uq_sa_channel_platform_ext"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
-    external_account_id: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    external_account_id: Mapped[str] = mapped_column(
+        String(160), nullable=False, index=True
+    )
     handle: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     display_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     # Optional per-channel token override (falls back to env token for Tenant #1)
@@ -163,7 +179,10 @@ class Prospect(Base):
     __tablename__ = "sa_prospects"
     __table_args__ = (
         UniqueConstraint(
-            "tenant_id", "platform", "external_user_id", name="uq_sa_prospect_tenant_ext"
+            "tenant_id",
+            "platform",
+            "external_user_id",
+            name="uq_sa_prospect_tenant_ext",
         ),
     )
 
@@ -171,15 +190,22 @@ class Prospect(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
-    external_user_id: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    external_user_id: Mapped[str] = mapped_column(
+        String(160), nullable=False, index=True
+    )
     handle: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     display_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     phone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    external_member_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    external_member_id: Mapped[Optional[str]] = mapped_column(
+        String(120), nullable=True
+    )
     stage: Mapped[str] = mapped_column(String(40), nullable=False, default="new")
     facts_json: Mapped[dict[str, Any]] = mapped_column(
         JSONType, nullable=False, default=dict
@@ -210,13 +236,21 @@ class Conversation(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     channel_account_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_channel_accounts.id", ondelete="CASCADE"), nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("sa_channel_accounts.id", ondelete="CASCADE"),
+        nullable=False,
     )
     prospect_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_prospects.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_prospects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     external_thread_id: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
@@ -229,7 +263,9 @@ class Conversation(Base):
     human_takeover_until: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    last_message_preview: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    last_message_preview: Mapped[Optional[str]] = mapped_column(
+        String(300), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -238,7 +274,9 @@ class Conversation(Base):
     )
 
     prospect: Mapped[Prospect] = relationship("Prospect", lazy="joined")
-    channel_account: Mapped[ChannelAccount] = relationship("ChannelAccount", lazy="joined")
+    channel_account: Mapped[ChannelAccount] = relationship(
+        "ChannelAccount", lazy="joined"
+    )
 
 
 class Message(Base):
@@ -256,12 +294,20 @@ class Message(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_conversations.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
-    external_message_id: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    external_message_id: Mapped[Optional[str]] = mapped_column(
+        String(200), nullable=True
+    )
     direction: Mapped[str] = mapped_column(String(16), nullable=False)
     sender_type: Mapped[str] = mapped_column(String(32), nullable=False)
     text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -289,7 +335,10 @@ class Skill(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     slug: Mapped[str] = mapped_column(String(80), nullable=False)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
@@ -321,10 +370,16 @@ class SkillVersion(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     skill_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_skills.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_skills.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
@@ -341,24 +396,34 @@ class DraftReply(Base):
 
     __tablename__ = "sa_drafts"
     __table_args__ = (
-        Index("ix_sa_draft_tenant_status", "tenant_id", "approval_status", "created_at"),
+        Index(
+            "ix_sa_draft_tenant_status", "tenant_id", "approval_status", "created_at"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_conversations.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     trigger_message_ids_json: Mapped[list[str]] = mapped_column(
         JSONType, nullable=False, default=list
     )
     proposed_text: Mapped[str] = mapped_column(Text, nullable=False)
     final_sent_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    intent: Mapped[str] = mapped_column(String(64), nullable=False, default="general_inquiry")
+    intent: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="general_inquiry"
+    )
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     reasoning_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     skills_used_json: Mapped[list[dict[str, Any]]] = mapped_column(
@@ -381,7 +446,9 @@ class DraftReply(Base):
         DateTime(timezone=True), nullable=True
     )
     owner_edit_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    outbound_message_id: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    outbound_message_id: Mapped[Optional[str]] = mapped_column(
+        String(200), nullable=True
+    )
     send_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     langfuse_trace_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     alert_sent_at: Mapped[Optional[datetime]] = mapped_column(
@@ -404,10 +471,16 @@ class TurnTrace(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     draft_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_drafts.id", ondelete="SET NULL"), nullable=True, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_drafts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
     )
     model_name: Mapped[str] = mapped_column(String(120), nullable=False)
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -435,10 +508,15 @@ class EvalCase(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     source_draft_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_drafts.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_drafts.id", ondelete="SET NULL"),
+        nullable=True,
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     category: Mapped[str] = mapped_column(String(64), nullable=False, default="general")
@@ -471,7 +549,10 @@ class EvalRun(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sa_tenants.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="running")
     model_name: Mapped[str] = mapped_column(String(120), nullable=False)

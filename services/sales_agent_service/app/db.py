@@ -69,7 +69,9 @@ def _cached_sessionmaker(url: str) -> async_sessionmaker[AsyncSession]:
 
 def get_sales_agent_sessionmaker() -> async_sessionmaker[AsyncSession]:
     """Return the Sales Agent sessionmaker (dedicated URL if set, else shared DB)."""
-    dedicated_url = (getattr(get_settings(), "SALES_AGENT_DATABASE_URL", "") or "").strip()
+    dedicated_url = (
+        getattr(get_settings(), "SALES_AGENT_DATABASE_URL", "") or ""
+    ).strip()
     if dedicated_url:
         return _cached_sessionmaker(dedicated_url)
     return AsyncSessionLocal

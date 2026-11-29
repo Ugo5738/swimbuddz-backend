@@ -87,7 +87,9 @@ def parse_meta_webhook_payload(payload: dict[str, Any]) -> list[NormalizedInboun
 
                 # For echoes sent by the business account, sender is the business account
                 # and recipient is the prospect.
-                account_id = entry_account_id or (sender_id if is_echo else recipient_id)
+                account_id = entry_account_id or (
+                    sender_id if is_echo else recipient_id
+                )
                 prospect_id = recipient_id if is_echo else sender_id
                 if not account_id or not prospect_id:
                     continue

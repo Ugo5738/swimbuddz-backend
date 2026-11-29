@@ -9,7 +9,9 @@ class AutonomyMode(str, Enum):
     """Per-tenant dispatch autonomy dial."""
 
     COPILOT = "copilot"  # 100% owner review & approval before sending (v1 default)
-    SELECTIVE_AUTO = "selective_auto"  # Auto-send allowlisted intents when policy passes
+    SELECTIVE_AUTO = (
+        "selective_auto"  # Auto-send allowlisted intents when policy passes
+    )
 
 
 class ChannelPlatform(str, Enum):

@@ -28,29 +28,48 @@ _NAIRA_REGEX = re.compile(
 _PAYMENT_CONFIRM_PATTERNS = [
     re.compile(r"\bpayment\s+(?:is\s+)?confirmed\b", re.IGNORECASE),
     re.compile(r"\bwe\s+(?:have\s+)?received\s+your\s+payment\b", re.IGNORECASE),
-    re.compile(r"\byour\s+spot\s+is\s+(?:now\s+)?(?:confirmed|booked|secured)\b", re.IGNORECASE),
+    re.compile(
+        r"\byour\s+spot\s+is\s+(?:now\s+)?(?:confirmed|booked|secured)\b", re.IGNORECASE
+    ),
     re.compile(r"\benrollment\s+(?:is\s+)?(?:activated|confirmed)\b", re.IGNORECASE),
 ]
 
 _RECEIPT_TRIGGER_PATTERNS = [
-    re.compile(r"\b(?:transferred|sent\s+the\s+money|receipt|proof\s+of\s+payment|bank\s+transfer|paid\s+already)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:transferred|sent\s+the\s+money|receipt|proof\s+of\s+payment|bank\s+transfer|paid\s+already)\b",
+        re.IGNORECASE,
+    ),
 ]
 
 _AD_HOC_DISCOUNT_PATTERNS = [
-    re.compile(r"\b(?:i\s+can\s+give\s+you|here\s+is)\s+(?:a\s+)?(?:discount|\d+%\s+off)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:i\s+can\s+give\s+you|here\s+is)\s+(?:a\s+)?(?:discount|\d+%\s+off)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\buse\s+(?:promo|discount)\s+code\b", re.IGNORECASE),
     re.compile(r"\bspecial\s+discount\s+for\s+you\b", re.IGNORECASE),
-    re.compile(r"\bwe\s+can\s+do\s+(?:₦|ngn\s*)?(?:100|110|120|130|140)[,0-9k]*\b", re.IGNORECASE),
+    re.compile(
+        r"\bwe\s+can\s+do\s+(?:₦|ngn\s*)?(?:100|110|120|130|140)[,0-9k]*\b",
+        re.IGNORECASE,
+    ),
 ]
 
 _INVENTED_PROGRAM_PATTERNS = [
-    re.compile(r"\bwe\s+(?:offer|have)\s+a\s+(?:1|one)[-\s]month\s+(?:programme|program|course|cohort)\b", re.IGNORECASE),
-    re.compile(r"\b(?:1-on-1|one-on-one|private)\s+(?:coaching|lessons?)\s+(?:is\s+)?included\s+(?:in|at)\s+(?:the\s+)?group\b", re.IGNORECASE),
+    re.compile(
+        r"\bwe\s+(?:offer|have)\s+a\s+(?:1|one)[-\s]month\s+(?:programme|program|course|cohort)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:1-on-1|one-on-one|private)\s+(?:coaching|lessons?)\s+(?:is\s+)?included\s+(?:in|at)\s+(?:the\s+)?group\b",
+        re.IGNORECASE,
+    ),
 ]
 
 _CLUB_DIRECT_PAY_PATTERNS = [
     re.compile(r"/checkout\b", re.IGNORECASE),
-    re.compile(r"\bpay\s+for\s+club\s+(?:now|immediately|right\s+away)\b", re.IGNORECASE),
+    re.compile(
+        r"\bpay\s+for\s+club\s+(?:now|immediately|right\s+away)\b", re.IGNORECASE
+    ),
 ]
 
 
@@ -94,7 +113,10 @@ def evaluate_policy_gate(
 
     # 1. Payment proof / receipt screenshot trap (ADR-003)
     looks_like_receipt_input = bool(
-        (inbound_media_type == "image" and any(p.search(inbound_text or "") for p in _RECEIPT_TRIGGER_PATTERNS))
+        (
+            inbound_media_type == "image"
+            and any(p.search(inbound_text or "") for p in _RECEIPT_TRIGGER_PATTERNS)
+        )
         or any(p.search(inbound_text or "") for p in _RECEIPT_TRIGGER_PATTERNS)
     )
     if looks_like_receipt_input:
@@ -143,7 +165,10 @@ def evaluate_policy_gate(
 
         # Explicit Island vs Mainland tuition guard (ADR-018)
         loc = str(prospect_facts.get("location") or "").lower()
-        if any(k in loc for k in ("victoria island", "victoria_island", "vi")) and 165000 in quoted_amounts:
+        if (
+            any(k in loc for k in ("victoria island", "victoria_island", "vi"))
+            and 165000 in quoted_amounts
+        ):
             flags.append("wrong_location_price_mainland_quoted_for_vi")
         if "ikoyi" in loc and (165000 in quoted_amounts or 240000 in quoted_amounts):
             flags.append("wrong_location_price_non_ikoyi_quoted_for_ikoyi")

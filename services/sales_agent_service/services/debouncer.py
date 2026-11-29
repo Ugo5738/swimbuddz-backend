@@ -36,7 +36,9 @@ async def _get_redis():
         return None
 
 
-async def register_burst_generation(conversation_id: str, ttl_seconds: int = 120) -> str:
+async def register_burst_generation(
+    conversation_id: str, ttl_seconds: int = 120
+) -> str:
     """Record a new burst generation token for `conversation_id` and return it."""
     token = f"{time.time_ns()}"
     _LOCAL_GENERATIONS[conversation_id] = token

@@ -228,7 +228,9 @@ class SwimBuddzHttpToolProvider:
         return {
             "source": "live_api" if live_source else "canonical_fallback",
             "readiness_gate_required": True,
-            "readiness_requirements": _SWIMBUDDZ_FALLBACK_CLUB["readiness_requirements"],
+            "readiness_requirements": _SWIMBUDDZ_FALLBACK_CLUB[
+                "readiness_requirements"
+            ],
             "annual_community_membership_ngn": 20000,
             "locations": locations,
             "plans": plans,

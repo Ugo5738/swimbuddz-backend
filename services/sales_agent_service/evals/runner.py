@@ -148,7 +148,9 @@ async def run_tenant_eval_suite(
 
 async def _cli_main() -> None:
     from services.sales_agent_service.app.db import get_sales_agent_sessionmaker
-    from services.sales_agent_service.services.seed import ensure_default_swimbuddz_tenant
+    from services.sales_agent_service.services.seed import (
+        ensure_default_swimbuddz_tenant,
+    )
 
     factory = get_sales_agent_sessionmaker()
     async with factory() as db:

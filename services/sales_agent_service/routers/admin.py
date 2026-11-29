@@ -77,7 +77,9 @@ def _tenant_to_out(tenant: SalesTenant) -> TenantOut:
 
 async def _enrich_draft(db: AsyncSession, draft: DraftReply) -> DraftOut:
     out = DraftOut.model_validate(draft)
-    conv = await db.scalar(select(Conversation).where(Conversation.id == draft.conversation_id))
+    conv = await db.scalar(
+        select(Conversation).where(Conversation.id == draft.conversation_id)
+    )
     if conv is not None:
         out.last_inbound_preview = conv.last_message_preview
         out.window_expires_at = conv.window_expires_at
@@ -328,7 +330,8 @@ async def simulate_inbound_turn(
     _, tenant = ctx
     sim_channel = await db.scalar(
         select(ChannelAccount).where(
-            ChannelAccount.tenant_id == tenant.id, ChannelAccount.platform == "simulator"
+            ChannelAccount.tenant_id == tenant.id,
+            ChannelAccount.platform == "simulator",
         )
     )
     if sim_channel is None:
@@ -345,7 +348,9 @@ async def simulate_inbound_turn(
         await db.refresh(sim_channel)
 
     ext_user_id = f"sim_user_{payload.prospect_handle.lstrip('@').lower()}"
-    thread_id = payload.external_thread_id or f"{sim_channel.external_account_id}:{ext_user_id}"
+    thread_id = (
+        payload.external_thread_id or f"{sim_channel.external_account_id}:{ext_user_id}"
+    )
     event = NormalizedInboundEvent(
         platform="simulator",
         external_account_id=sim_channel.external_account_id,
@@ -469,7 +474,9 @@ async def create_skill_version(
     return SkillVersionOut.model_validate(new_ver)
 
 
-@router.post("/skills/{skill_id}/versions/{version_id}/activate", response_model=SkillVersionOut)
+@router.post(
+    "/skills/{skill_id}/versions/{version_id}/activate", response_model=SkillVersionOut
+)
 async def activate_skill_version(
     skill_id: uuid.UUID,
     version_id: uuid.UUID,

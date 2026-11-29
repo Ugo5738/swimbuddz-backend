@@ -38,7 +38,9 @@ class TenantOut(BaseModel):
 
 
 class TenantSettingsUpdate(BaseModel):
-    autonomy_mode: Optional[str] = Field(default=None, pattern="^(copilot|selective_auto)$")
+    autonomy_mode: Optional[str] = Field(
+        default=None, pattern="^(copilot|selective_auto)$"
+    )
     auto_send_intents_json: Optional[list[str]] = None
     auto_send_min_confidence: Optional[float] = Field(default=None, ge=0.5, le=1.0)
     human_takeover_cooldown_minutes: Optional[int] = Field(default=None, ge=5, le=1440)
@@ -54,7 +56,9 @@ class TenantSettingsUpdate(BaseModel):
 
 
 class ChannelAccountCreate(BaseModel):
-    platform: str = Field(default="instagram", pattern="^(instagram|whatsapp|simulator)$")
+    platform: str = Field(
+        default="instagram", pattern="^(instagram|whatsapp|simulator)$"
+    )
     external_account_id: str = Field(min_length=1, max_length=160)
     handle: Optional[str] = None
     display_name: Optional[str] = None
