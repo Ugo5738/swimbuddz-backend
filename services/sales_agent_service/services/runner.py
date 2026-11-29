@@ -1,0 +1,565 @@
+"""Replaceable `AgentRunner` engine plug (`ADR-027` Layer 1).
+
+All conversation state, skills, drafts, and evals live in Postgres. This module
+is the single narrow ~250-line adapter wrapping the model/SDK loop (default:
+provider-agnostic `litellm`) so switching to PydanticAI, OpenAI Agents SDK,
+Claude Agent SDK, or Google ADK later never touches any other module.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional, Protocol
+
+from libs.common.config import get_settings
+from libs.common.logging import get_logger
+from services.sales_agent_service.services.tool_provider import TenantToolProvider
+
+logger = get_logger(__name__)
+
+
+@dataclass
+class ActiveSkillSnippet:
+    slug: str
+    version: int
+    title: str
+    markdown_body: str
+
+
+@dataclass
+class TurnContext:
+    tenant_slug: str
+    tenant_name: str
+    model_name: str
+    prospect_handle: Optional[str]
+    prospect_name: Optional[str]
+    prospect_facts: dict[str, Any]
+    conversation_history: list[dict[str, str]]
+    inbound_text: str
+    inbound_media_type: Optional[str] = None
+    skills: list[ActiveSkillSnippet] = field(default_factory=list)
+
+
+@dataclass
+class TurnProposal:
+    proposed_text: str
+    intent: str
+    confidence: float
+    reasoning_summary: str
+    extracted_facts: dict[str, Any] = field(default_factory=dict)
+    tools_called: list[dict[str, Any]] = field(default_factory=list)
+    escalation_requested: bool = False
+    escalation_reason: Optional[str] = None
+    model_name: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: int = 0
+
+
+class AgentRunner(Protocol):
+    """Narrow swappable engine interface."""
+
+    async def run_turn(
+        self, ctx: TurnContext, tool_provider: TenantToolProvider
+    ) -> TurnProposal: ...
+
+
+def infer_candidate_intents(inbound_text: str, facts: dict[str, Any]) -> list[str]:
+    """Fast deterministic intent pre-classifier for progressive skill loading."""
+    low = (inbound_text or "").lower()
+    intents: list[str] = []
+    if any(
+        k in low
+        for k in (
+            "expensive",
+            "discount",
+            "cheap",
+            "1 month",
+            "one month",
+            "installment",
+            "price",
+            "cost",
+            "how much",
+        )
+    ):
+        intents.append("pricing_objection")
+    if any(
+        k in low for k in ("club", "25m", "tread", "pod", "weekly swim", "assessment")
+    ):
+        intents.append("club_sales")
+    if any(
+        k in low
+        for k in (
+            "beginner",
+            "learn",
+            "academy",
+            "cohort",
+            "afraid",
+            "fear",
+            "lessons",
+            "classes",
+        )
+    ):
+        intents.append("academy_sales")
+    if any(
+        k in low
+        for k in ("transfer", "receipt", "paid", "refund", "complaint", "corporate")
+    ):
+        intents.append("escalation_and_safety")
+    if not facts.get("location") or not facts.get("swim_level"):
+        intents.append("qualification")
+    if not intents:
+        intents.append("academy_sales")
+    return intents
+
+
+_TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_live_academy_cohorts",
+            "description": "Fetch live Academy cohorts, locations, schedules, and authoritative tuition prices from the tenant backend.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "Optional Lagos area (e.g. mainland, yaba, ikeja, festac, victoria island, ikoyi).",
+                    },
+                    "level": {
+                        "type": "string",
+                        "description": "Optional skill level (e.g. beginner).",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_club_overview",
+            "description": "Fetch live Club locations, quarterly fees, and readiness gate requirements.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "Optional area filter.",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_tracked_link",
+            "description": "Generate a tracked signup/readiness/program link for the prospect.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "destination": {
+                        "type": "string",
+                        "enum": [
+                            "academy_programs",
+                            "club_readiness",
+                            "register",
+                            "billing",
+                            "store",
+                            "sessions",
+                            "pools",
+                        ],
+                    },
+                },
+                "required": ["destination"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_lead_facts",
+            "description": "Persist newly learned structured facts about this prospect (location, swim_level, goal, objection, stage).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {"type": "string"},
+                    "swim_level": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "objection": {"type": "string"},
+                    "stage": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_human_escalation",
+            "description": "Flag this thread for urgent human owner handling (bank receipts, custom payment plans, complaints, medical/severe fear, corporate).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string"},
+                    "urgency": {"type": "string", "enum": ["normal", "high"]},
+                },
+                "required": ["reason"],
+            },
+        },
+    },
+]
+
+
+def _has_any_llm_key(model_name: str) -> bool:
+    settings = get_settings()
+    low = (model_name or "").lower()
+    if low.startswith("gemini/"):
+        return bool((getattr(settings, "GEMINI_API_KEY", "") or "").strip())
+    if low.startswith("claude") or low.startswith("anthropic/"):
+        return bool((getattr(settings, "ANTHROPIC_API_KEY", "") or "").strip())
+    return bool((getattr(settings, "OPENAI_API_KEY", "") or "").strip())
+
+
+def _extract_location_hint(text: str, facts: dict[str, Any]) -> Optional[str]:
+    low = (text or "").lower()
+    for key, label in [
+        ("ikoyi", "ikoyi"),
+        ("victoria island", "victoria_island"),
+        (" vi ", "victoria_island"),
+        ("vi?", "victoria_island"),
+        ("yaba", "yaba"),
+        ("ikeja", "ikeja"),
+        ("festac", "festac"),
+        ("ago", "ago"),
+        ("mainland", "mainland"),
+    ]:
+        if key in f" {low} ":
+            return label
+    return facts.get("location")
+
+
+def _parse_structured_reply(raw_text: str, fallback_intent: str) -> dict[str, Any]:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        lines = [
+            line for line in cleaned.splitlines() if not line.strip().startswith("```")
+        ]
+        cleaned = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and parsed.get("reply"):
+            return parsed
+    except Exception:
+        pass
+    return {
+        "reply": cleaned
+        or "Thanks for reaching out! Could you share which area of Lagos you're closest to and whether you're learning from scratch or already comfortable swimming?",
+        "intent": fallback_intent,
+        "confidence": 0.72,
+        "reasoning": "plain_text_fallback",
+    }
+
+
+class LiteLLMAgentRunner:
+    """Provider-agnostic multi-turn tool-calling runner backed by LiteLLM."""
+
+    def __init__(self, *, max_tool_rounds: int = 4) -> None:
+        self.max_tool_rounds = max_tool_rounds
+
+    def _compile_system_prompt(self, ctx: TurnContext) -> str:
+        skills_block = "\n\n---\n\n".join(
+            f"### SKILL: {s.slug} (v{s.version}) — {s.title}\n{s.markdown_body.strip()}"
+            for s in ctx.skills
+        )
+        facts_json = json.dumps(ctx.prospect_facts or {}, indent=2)
+        return (
+            f"You are {ctx.tenant_name}'s sales representative responding to an Instagram DM.\n"
+            "Follow all active skills below strictly. Always call read-only catalog tools before "
+            "quoting prices, cohorts, or Club requirements. Never invent programmes, discounts, "
+            "or confirm payment receipts.\n\n"
+            f"## Known Prospect Facts\n```json\n{facts_json}\n```\n\n"
+            f"## Active Skills\n{skills_block}\n\n"
+            "## Output Format\n"
+            "After calling any needed tools, respond ONLY with valid JSON matching:\n"
+            '{"reply": "<concise DM reply>", "intent": "<qualification|academy_sales|club_sales|pricing_objection|escalation_and_safety|general_inquiry>", '
+            '"confidence": 0.0-1.0, "reasoning": "<1 short sentence explaining your choice>"}'
+        )
+
+    async def _execute_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        tool_provider: TenantToolProvider,
+        extracted_facts: dict[str, Any],
+        escalation_state: dict[str, Any],
+    ) -> dict[str, Any]:
+        if name == "get_live_academy_cohorts":
+            return await tool_provider.get_live_academy_cohorts(
+                location=arguments.get("location"),
+                level=arguments.get("level"),
+            )
+        if name == "get_club_overview":
+            return await tool_provider.get_club_overview(
+                location=arguments.get("location")
+            )
+        if name == "generate_tracked_link":
+            return await tool_provider.generate_tracked_link(
+                destination=str(arguments.get("destination") or "academy_programs")
+            )
+        if name == "update_lead_facts":
+            for k in ("location", "swim_level", "goal", "objection", "stage"):
+                if arguments.get(k):
+                    extracted_facts[k] = arguments[k]
+            return {"status": "saved", "facts": extracted_facts}
+        if name == "request_human_escalation":
+            escalation_state["requested"] = True
+            escalation_state["reason"] = str(arguments.get("reason") or "owner_review")
+            return {"status": "escalated", "reason": escalation_state["reason"]}
+        return {"error": f"Unknown tool: {name}"}
+
+    async def _run_deterministic_offline_fallback(
+        self,
+        ctx: TurnContext,
+        tool_provider: TenantToolProvider,
+    ) -> TurnProposal:
+        """Safe tool-backed fallback used ONLY when no LLM API key is configured locally."""
+        start = time.monotonic()
+        tools_called: list[dict[str, Any]] = []
+        extracted_facts: dict[str, Any] = {}
+        escalation_requested = False
+        escalation_reason: Optional[str] = None
+
+        loc = _extract_location_hint(ctx.inbound_text, ctx.prospect_facts)
+        if loc:
+            extracted_facts["location"] = loc
+        low = (ctx.inbound_text or "").lower()
+
+        # Receipt / payment proof check first
+        if any(k in low for k in ("transferred", "receipt", "proof", "paid")):
+            escalation_requested = True
+            escalation_reason = "possible_payment_proof"
+            link = await tool_provider.generate_tracked_link(destination="billing")
+            tools_called.append(
+                {
+                    "name": "generate_tracked_link",
+                    "arguments": {"destination": "billing"},
+                    "result": link,
+                }
+            )
+            reply = (
+                "Thank you for sending that over! Our admin team verifies all bank transfers "
+                "directly against bank credit before confirming enrollment — I've flagged this "
+                f"for our team right away, and you can also upload your receipt here: {link['url']}"
+            )
+            intent = "escalation_and_safety"
+            conf = 0.90
+        elif "club" in low:
+            club = await tool_provider.get_club_overview(location=loc)
+            link = await tool_provider.generate_tracked_link(
+                destination="club_readiness"
+            )
+            tools_called.append(
+                {
+                    "name": "get_club_overview",
+                    "arguments": {"location": loc},
+                    "result": club,
+                }
+            )
+            tools_called.append(
+                {
+                    "name": "generate_tracked_link",
+                    "arguments": {"destination": "club_readiness"},
+                    "result": link,
+                }
+            )
+            extracted_facts["goal"] = "club"
+            reply = (
+                "Love that you're keen on SwimBuddz Club! For everyone's safety, Club swimmers "
+                "first complete a quick readiness check (25m continuous swim + 30 seconds treading "
+                "water, via short video or in-pool) before Club checkout unlocks. Are you comfortable "
+                f"with both right now? You can start your readiness check here: {link['url']}"
+            )
+            intent = "club_sales"
+            conf = 0.88
+        elif any(
+            k in low for k in ("discount", "expensive", "110k", "one month", "1 month")
+        ):
+            cohorts = await tool_provider.get_live_academy_cohorts(location=loc)
+            tools_called.append(
+                {
+                    "name": "get_live_academy_cohorts",
+                    "arguments": {"location": loc},
+                    "result": cohorts,
+                }
+            )
+            if "month" in low:
+                reply = (
+                    "Totally get wanting to make fast progress! Is the 1-month preference mainly "
+                    "because of a travel/work deadline or budget? Our beginner cohort runs across "
+                    "structured small-group sessions (4–6 learners per coach) so adult learners build "
+                    "genuine water safety without rushing — let me know your timeline and preferred area."
+                )
+            else:
+                escalation_requested = True
+                escalation_reason = "custom_commercial_terms_inquiry"
+                reply = (
+                    "I completely understand — it's a real investment. We keep cohort tuition standard "
+                    "to maintain small 4–6 learner groups and vetted pools, so I can't offer an ad-hoc "
+                    "discount in DM. Is paying all at once the main concern? I can flag this for our team "
+                    "to share available cohort installment options with you."
+                )
+            intent = "pricing_objection"
+            conf = 0.84
+        else:
+            cohorts = await tool_provider.get_live_academy_cohorts(location=loc)
+            link = await tool_provider.generate_tracked_link(
+                destination="academy_programs"
+            )
+            tools_called.append(
+                {
+                    "name": "get_live_academy_cohorts",
+                    "arguments": {"location": loc},
+                    "result": cohorts,
+                }
+            )
+            tools_called.append(
+                {
+                    "name": "generate_tracked_link",
+                    "arguments": {"destination": "academy_programs"},
+                    "result": link,
+                }
+            )
+            first = (cohorts.get("cohorts") or [{}])[0]
+            tuition = first.get("tuition_ngn")
+            loc_label = first.get("location") or "Lagos"
+            if loc and tuition:
+                reply = (
+                    f"Welcome to SwimBuddz! Our {loc_label} Beginner Academy small-group cohort "
+                    f"(4–6 learners per coach) is ₦{int(tuition):,}. Are you starting completely "
+                    f"from scratch or already a bit comfortable in water? You can also browse intakes here: {link['url']}"
+                )
+            else:
+                reply = (
+                    "Welcome to SwimBuddz! Which part of Lagos is easiest for you (Mainland — "
+                    "Yaba/Ikeja/Festac — or Island — VI/Ikoyi), and are you learning from scratch "
+                    "or already comfortable swimming?"
+                )
+            intent = "academy_sales" if loc else "qualification"
+            conf = 0.85
+
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        return TurnProposal(
+            proposed_text=reply,
+            intent=intent,
+            confidence=conf,
+            reasoning_summary="offline_deterministic_fallback_no_llm_key",
+            extracted_facts=extracted_facts,
+            tools_called=tools_called,
+            escalation_requested=escalation_requested,
+            escalation_reason=escalation_reason,
+            model_name=f"offline-fallback({ctx.model_name})",
+            latency_ms=elapsed_ms,
+        )
+
+    async def run_turn(
+        self, ctx: TurnContext, tool_provider: TenantToolProvider
+    ) -> TurnProposal:
+        if not _has_any_llm_key(ctx.model_name):
+            return await self._run_deterministic_offline_fallback(ctx, tool_provider)
+
+        import litellm
+
+        start = time.monotonic()
+        system_prompt = self._compile_system_prompt(ctx)
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for turn in ctx.conversation_history[-12:]:
+            messages.append(
+                {
+                    "role": turn.get("role", "user"),
+                    "content": turn.get("content", ""),
+                }
+            )
+        user_content = ctx.inbound_text or ""
+        if ctx.inbound_media_type:
+            user_content = f"[Attached {ctx.inbound_media_type}] {user_content}".strip()
+        messages.append({"role": "user", "content": user_content})
+
+        tools_called: list[dict[str, Any]] = []
+        extracted_facts: dict[str, Any] = {}
+        escalation_state: dict[str, Any] = {"requested": False, "reason": None}
+        total_prompt = 0
+        total_completion = 0
+        final_content = ""
+
+        for _ in range(self.max_tool_rounds):
+            resp = await litellm.acompletion(
+                model=ctx.model_name,
+                messages=messages,
+                tools=_TOOL_SCHEMAS,
+                tool_choice="auto",
+                temperature=0.3,
+                max_tokens=600,
+            )
+            usage = getattr(resp, "usage", None)
+            if usage:
+                total_prompt += int(getattr(usage, "prompt_tokens", 0) or 0)
+                total_completion += int(getattr(usage, "completion_tokens", 0) or 0)
+
+            choice_msg = resp.choices[0].message
+            tool_calls = getattr(choice_msg, "tool_calls", None) or []
+            if not tool_calls:
+                final_content = choice_msg.content or ""
+                break
+
+            messages.append(
+                choice_msg.model_dump()
+                if hasattr(choice_msg, "model_dump")
+                else {
+                    "role": "assistant",
+                    "content": choice_msg.content,
+                    "tool_calls": tool_calls,
+                }
+            )
+            for tc in tool_calls:
+                fn_name = tc.function.name
+                try:
+                    fn_args = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    fn_args = {}
+                result = await self._execute_tool(
+                    fn_name, fn_args, tool_provider, extracted_facts, escalation_state
+                )
+                tools_called.append(
+                    {"name": fn_name, "arguments": fn_args, "result": result}
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": fn_name,
+                        "content": json.dumps(result, default=str),
+                    }
+                )
+
+        fallback_intent = infer_candidate_intents(ctx.inbound_text, ctx.prospect_facts)[
+            0
+        ]
+        parsed = _parse_structured_reply(final_content, fallback_intent)
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+
+        return TurnProposal(
+            proposed_text=str(parsed.get("reply") or ""),
+            intent=str(parsed.get("intent") or fallback_intent),
+            confidence=float(parsed.get("confidence", 0.78)),
+            reasoning_summary=str(parsed.get("reasoning") or ""),
+            extracted_facts=extracted_facts,
+            tools_called=tools_called,
+            escalation_requested=bool(escalation_state["requested"]),
+            escalation_reason=escalation_state["reason"],
+            model_name=ctx.model_name,
+            prompt_tokens=total_prompt,
+            completion_tokens=total_completion,
+            latency_ms=elapsed_ms,
+        )

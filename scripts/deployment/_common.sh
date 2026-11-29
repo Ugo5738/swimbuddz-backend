@@ -20,6 +20,7 @@ WORKER_SERVICES=(
   reporting-worker
   corporate-worker
   ledger-worker
+  sales-agent-worker
   attendance-worker
   pools-worker
   ai-worker

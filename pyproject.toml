@@ -93,6 +93,7 @@ include = ["libs*", "services*", "mcp*", "alembic*"]
 [tool.setuptools.package-data]
 "services.ledger_service" = ["coa_templates/*.yaml"]
 "services.reporting_service" = ["assets/*.json"]
+"services.sales_agent_service" = ["skills/*/*.md", "evals/*.jsonl"]
 
 [tool.ruff]
 extend-exclude = [
