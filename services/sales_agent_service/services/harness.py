@@ -346,7 +346,7 @@ async def _dispatch_outbound_reply(
                 recipient_id=prospect.external_user_id,
                 text=text,
                 access_token=token,
-                account_id="me",
+                account_id=channel.external_account_id or "me",
                 api_host=channel.api_host or "graph.facebook.com",
             )
             return str(res.get("message_id") or f"ig_{uuid.uuid4().hex[:12]}"), None
