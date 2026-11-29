@@ -230,7 +230,8 @@ class Settings(BaseSettings):
     # tab. Flip ON once it's built + per-moment placement is accurate enough.
     STROKELAB_TIMELINE_VIEW: bool = False
 
-    # Langfuse observability
+    # Langfuse observability (supports both LANGFUSE_BASE_URL and legacy LANGFUSE_HOST)
+    LANGFUSE_BASE_URL: str = ""
     LANGFUSE_HOST: str = ""
     LANGFUSE_PUBLIC_KEY: str = ""
     LANGFUSE_SECRET_KEY: str = ""

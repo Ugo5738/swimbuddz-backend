@@ -42,6 +42,7 @@ from services.sales_agent_service.services.notifications import (
 from services.sales_agent_service.services.observability import (
     record_owner_feedback_score,
     record_turn_trace,
+    resolve_langfuse_host,
 )
 from services.sales_agent_service.services.policy_gate import evaluate_policy_gate
 from services.sales_agent_service.services.seed import ensure_default_swimbuddz_tenant
@@ -591,3 +592,10 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
             value=0.6,
             comment="Shortened closing",
         )
+
+    s_base = MagicMock(LANGFUSE_BASE_URL="https://us.cloud.langfuse.com", LANGFUSE_HOST="")
+    with patch(
+        "services.sales_agent_service.services.observability.get_settings",
+        return_value=s_base,
+    ):
+        assert resolve_langfuse_host() == "https://us.cloud.langfuse.com"

@@ -28,6 +28,16 @@ def is_langfuse_configured() -> bool:
     )
 
 
+def resolve_langfuse_host() -> str:
+    """Resolve Langfuse base URL (`LANGFUSE_BASE_URL` preferred, fallback `LANGFUSE_HOST`)."""
+    settings = get_settings()
+    return (
+        (getattr(settings, "LANGFUSE_BASE_URL", "") or "").strip()
+        or (getattr(settings, "LANGFUSE_HOST", "") or "").strip()
+        or "https://cloud.langfuse.com"
+    )
+
+
 def get_langfuse_client() -> Any:
     """Lazily initialize the Langfuse SDK client when keys are present."""
     global _LANGFUSE_CLIENT, _LANGFUSE_INIT_TRIED
@@ -42,7 +52,7 @@ def get_langfuse_client() -> Any:
     try:
         from langfuse import Langfuse
 
-        host = (getattr(settings, "LANGFUSE_HOST", "") or "").strip() or "https://cloud.langfuse.com"
+        host = resolve_langfuse_host()
         _LANGFUSE_CLIENT = Langfuse(
             public_key=settings.LANGFUSE_PUBLIC_KEY.strip(),
             secret_key=settings.LANGFUSE_SECRET_KEY.strip(),
