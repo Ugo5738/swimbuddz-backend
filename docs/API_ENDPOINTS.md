@@ -2286,3 +2286,19 @@ Internal service-to-service read summaries (`require_service_role`):
 - `GET /internal/ai/members/{member_auth_id}/strokelab-summary` (`ai_service`)
 - `GET /internal/reporting/members/{member_auth_id}/scorecard-summary` (`reporting_service`)
 - `GET /internal/volunteer/members/{member_id}/scorecard-summary` (`volunteer_service`)
+
+### Sales Agent Harness Service (`sales_agent_service`, port `8019`, ADR-027)
+
+Detachable multi-tenant AI Sales Agent Harness proxied via `gateway_service` at `/api/v1/sales-agent/*` (raw bytes + `X-Hub-Signature-256` preserved):
+
+- `GET /api/v1/sales-agent/webhooks/meta` (public Meta verification): verifies `hub.mode=subscribe` and `hub.verify_token` against `META_WEBHOOK_VERIFY_TOKEN`, echoing bare `hub.challenge` as `text/plain`.
+- `POST /api/v1/sales-agent/webhooks/meta` (public Meta webhook): verifies `X-Hub-Signature-256` HMAC-SHA256 with `META_APP_SECRET`, deduplicates on `external_message_id`, pauses AI on human-owner echo replies, and enqueues debounced turns on `arq:sales_agent`.
+- `GET /api/v1/sales-agent/admin/tenant` & `PATCH /api/v1/sales-agent/admin/tenant` (admin): inspect/update active tenant settings, autonomy dial (`copilot` vs `selective_auto`), email/dormant Telegram alerts, and self-hosted n8n webhook URL.
+- `GET /api/v1/sales-agent/admin/channels` & `POST /api/v1/sales-agent/admin/channels` (admin): list and upsert connected Instagram/WhatsApp/Simulator channel accounts.
+- `GET /api/v1/sales-agent/admin/drafts` (admin): list pending/approved/edited/rejected drafts enriched with prospect facts, policy flags, and Langfuse trace IDs.
+- `GET /api/v1/sales-agent/admin/conversations/{conversation_id}` (admin): full thread history, prospect memory, and draft timeline.
+- `POST /api/v1/sales-agent/admin/drafts/{draft_id}/approve` (admin): approve (or edit-and-approve with optional `owner_edit_reason` and `promote_to_eval`), dispatch via Meta Send API, score Langfuse trace, and emit n8n event.
+- `POST /api/v1/sales-agent/admin/drafts/{draft_id}/reject` (admin): reject draft without sending (with optional `pause_ai_minutes` takeover pause).
+- `POST /api/v1/sales-agent/admin/simulate` (admin): run an end-to-end simulated prospect turn without waiting for live Meta traffic.
+- `GET /api/v1/sales-agent/admin/skills`, `POST /api/v1/sales-agent/admin/skills/{skill_id}/versions`, `POST .../activate` (admin): versioned `SKILL.md` playbook management with explicit promotion/rollback.
+- `GET/POST /api/v1/sales-agent/admin/evals/cases`, `GET /api/v1/sales-agent/admin/evals/runs`, `POST /api/v1/sales-agent/admin/evals/run` (admin): offline golden eval corpus & regression suite runner.

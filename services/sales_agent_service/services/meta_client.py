@@ -1,0 +1,167 @@
+"""Meta Instagram Messaging API client & webhook signature verification.
+
+Supports both Unified / Facebook Login (`graph.facebook.com`) and Instagram Login
+(`graph.instagram.com`) setups cleanly.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import httpx
+from libs.common.config import get_settings
+from libs.common.logging import get_logger
+from services.sales_agent_service.schemas.webhook import NormalizedInboundEvent
+
+logger = get_logger(__name__)
+
+
+def verify_meta_signature(
+    raw_body: bytes,
+    signature_header: Optional[str],
+    app_secret: Optional[str] = None,
+) -> bool:
+    """Verify Meta's `X-Hub-Signature-256: sha256=<hex>` header in constant time."""
+    secret = (
+        app_secret
+        if app_secret is not None
+        else (getattr(get_settings(), "META_APP_SECRET", "") or "")
+    ).strip()
+    if not secret or not signature_header:
+        return False
+    if not signature_header.startswith("sha256="):
+        return False
+    received_sig = signature_header.split("=", 1)[1].strip()
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(received_sig, expected_sig)
+
+
+def parse_meta_webhook_payload(payload: dict[str, Any]) -> list[NormalizedInboundEvent]:
+    """Normalize Meta Instagram / Messenger webhook payloads into canonical events.
+
+    Handles:
+    - Standard `entry[].messaging[]` DM events (text, image, audio/voice note, video)
+    - Echo messages (`message.is_echo == True`) used to detect manual human replies
+    - Postbacks (`messaging[].postback`)
+    """
+    events: list[NormalizedInboundEvent] = []
+    obj_type = str(payload.get("object") or "").lower()
+    platform = "whatsapp" if obj_type == "whatsapp_business_account" else "instagram"
+
+    for entry in payload.get("entry") or []:
+        entry_account_id = str(entry.get("id") or "")
+        for msg_event in entry.get("messaging") or []:
+            sender_id = str((msg_event.get("sender") or {}).get("id") or "")
+            recipient_id = str((msg_event.get("recipient") or {}).get("id") or "")
+            ts_ms = msg_event.get("timestamp")
+            event_ts: Optional[datetime] = None
+            if isinstance(ts_ms, (int, float)):
+                # Meta sometimes sends seconds or milliseconds
+                seconds = ts_ms / 1000.0 if ts_ms > 10_000_000_000 else float(ts_ms)
+                event_ts = datetime.fromtimestamp(seconds, tz=timezone.utc)
+
+            message_obj = msg_event.get("message")
+            postback_obj = msg_event.get("postback")
+
+            if message_obj:
+                if message_obj.get("is_deleted"):
+                    continue
+                is_echo = bool(message_obj.get("is_echo", False))
+                mid = str(message_obj.get("mid") or "")
+                if not mid:
+                    continue
+
+                text = message_obj.get("text")
+                attachments = message_obj.get("attachments") or []
+                media_type: Optional[str] = None
+                media_url: Optional[str] = None
+                if attachments and isinstance(attachments, list):
+                    first = attachments[0] or {}
+                    media_type = first.get("type")
+                    media_url = (first.get("payload") or {}).get("url")
+
+                # For echoes sent by the business account, sender is the business account
+                # and recipient is the prospect.
+                account_id = entry_account_id or (
+                    sender_id if is_echo else recipient_id
+                )
+                prospect_id = recipient_id if is_echo else sender_id
+                if not account_id or not prospect_id:
+                    continue
+
+                events.append(
+                    NormalizedInboundEvent(
+                        platform=platform,
+                        external_account_id=account_id,
+                        external_user_id=prospect_id,
+                        external_thread_id=f"{account_id}:{prospect_id}",
+                        external_message_id=mid,
+                        text=text,
+                        media_type=media_type,
+                        media_url=media_url,
+                        is_echo=is_echo,
+                        timestamp=event_ts,
+                        raw_payload=msg_event,
+                    )
+                )
+            elif postback_obj:
+                mid = str(postback_obj.get("mid") or f"pb_{sender_id}_{ts_ms}")
+                account_id = entry_account_id or recipient_id
+                if not account_id or not sender_id:
+                    continue
+                text = postback_obj.get("title") or postback_obj.get("payload") or ""
+                events.append(
+                    NormalizedInboundEvent(
+                        platform=platform,
+                        external_account_id=account_id,
+                        external_user_id=sender_id,
+                        external_thread_id=f"{account_id}:{sender_id}",
+                        external_message_id=mid,
+                        text=text,
+                        is_echo=False,
+                        timestamp=event_ts,
+                        raw_payload=msg_event,
+                    )
+                )
+
+    return events
+
+
+async def send_instagram_dm(
+    *,
+    recipient_id: str,
+    text: str,
+    access_token: str,
+    account_id: str = "me",
+    api_host: str = "graph.facebook.com",
+    api_version: Optional[str] = None,
+) -> dict[str, Any]:
+    """Send an Instagram DM reply via Meta's Graph API Send endpoint."""
+    settings = get_settings()
+    version = api_version or getattr(settings, "META_GRAPH_API_VERSION", "v21.0")
+    host = (api_host or "graph.facebook.com").strip().rstrip("/")
+    url = f"https://{host}/{version}/{account_id}/messages"
+    payload = {
+        "recipient": {"id": recipient_id},
+        "message": {"text": text},
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        if resp.status_code >= 400:
+            logger.error(
+                "Meta IG send failed (%s): %s", resp.status_code, resp.text[:400]
+            )
+            resp.raise_for_status()
+        return resp.json()

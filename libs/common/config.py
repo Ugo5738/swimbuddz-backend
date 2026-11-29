@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     CHAT_SERVICE_URL: str = "http://chat-service:8016"
     CORPORATE_SERVICE_URL: str = "http://corporate-service:8017"
     LEDGER_SERVICE_URL: str = "http://ledger-service:8018"
+    SALES_AGENT_SERVICE_URL: str = "http://sales-agent-service:8019"
 
     # Ledger Service
     # SwimBuddz's own organization UUID in the multi-tenant ledger. Set per
@@ -81,6 +82,26 @@ class Settings(BaseSettings):
     # as `ledger_app`, or a completely standalone Postgres DB for B2B extraction).
     # When unset, ledger_service reuses DATABASE_URL.
     LEDGER_DATABASE_URL: str = ""
+
+    # Sales Agent Harness Service (ADR-027 — detachable multi-tenant core)
+    SALES_AGENT_DEFAULT_TENANT_ID: str = ""
+    SALES_AGENT_DATABASE_URL: str = ""
+    SALES_AGENT_MODEL: str = "gpt-4o-mini"
+    SALES_AGENT_DEBOUNCE_SECONDS: int = 5
+    SALES_AGENT_ALERT_EMAILS: list[str] = ["contactugodaniels@gmail.com"]
+    # Wired & dormant Telegram Bot alerts (flip true once TELEGRAM_BOT_TOKEN + CHAT_ID are set)
+    SALES_AGENT_TELEGRAM_ENABLED: bool = False
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_CHAT_ID: str = ""
+    # Self-hosted n8n Community Edition outbound domain event webhook
+    SALES_AGENT_N8N_WEBHOOK_URL: str = ""
+    SALES_AGENT_N8N_WEBHOOK_SECRET: str = ""
+    # Meta Instagram / WhatsApp Developer App credentials
+    META_APP_SECRET: str = ""
+    META_WEBHOOK_VERIFY_TOKEN: str = ""
+    META_GRAPH_API_VERSION: str = "v21.0"
+    SWIMBUDDZ_IG_ACCOUNT_ID: str = ""
+    SWIMBUDDZ_IG_ACCESS_TOKEN: str = ""
 
     # Weather Service
     # Provider for forecast data. "open-meteo" (default) needs no API key, but
@@ -209,7 +230,8 @@ class Settings(BaseSettings):
     # tab. Flip ON once it's built + per-moment placement is accurate enough.
     STROKELAB_TIMELINE_VIEW: bool = False
 
-    # Langfuse observability
+    # Langfuse observability (supports both LANGFUSE_BASE_URL and legacy LANGFUSE_HOST)
+    LANGFUSE_BASE_URL: str = ""
     LANGFUSE_HOST: str = ""
     LANGFUSE_PUBLIC_KEY: str = ""
     LANGFUSE_SECRET_KEY: str = ""

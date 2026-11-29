@@ -303,6 +303,20 @@ services:
     volumes:
       - .:/app
 
+  sales-agent-service:
+    build:
+      context: .
+      dockerfile: services/sales_agent_service/Dockerfile
+    container_name: swimbuddz_sales_agent
+    env_file:
+      - .env.dev
+    ports:
+      - "8019:8019"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - .:/app
+
   # ==================================================================
   # API GATEWAY
   # ==================================================================
@@ -350,6 +364,8 @@ services:
       corporate-service:
         condition: service_started
       ledger-service:
+        condition: service_started
+      sales-agent-service:
         condition: service_started
     ports:
       - "8000:8000"
@@ -672,9 +688,45 @@ services:
     volumes:
       - .:/app
 
+  sales-agent-worker:
+    build:
+      context: .
+      dockerfile: services/sales_agent_service/Dockerfile
+    container_name: swimbuddz_sales_agent_worker
+    env_file:
+      - .env.dev
+    depends_on:
+      redis:
+        condition: service_healthy
+      sales-agent-service:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: arq services.sales_agent_service.worker.WorkerSettings
+    volumes:
+      - .:/app
+
   # ==================================================================
   # INFRASTRUCTURE
   # ==================================================================
+  n8n:
+    # Self-hosted n8n Community Edition (outer automation/integration edge — ADR-027)
+    image: docker.n8n.io/n8nio/n8n:1.118.2
+    container_name: swimbuddz_n8n
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678/
+      - GENERIC_TIMEZONE=Africa/Lagos
+      - TZ=Africa/Lagos
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:-dev-local-n8n-encryption-key-change-me}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     container_name: swimbuddz_redis
@@ -692,6 +744,7 @@ services:
 volumes:
   swimbuddz_db_data:
   redis_data:
+  n8n_data:
   # Cached MediaPipe pose-landmarker + YOLOv8n weights for the ai-worker.
   # Persisting these across restarts saves the ~10s download on every boot
   # and avoids re-downloading on every CI run.

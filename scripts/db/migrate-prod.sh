@@ -49,6 +49,7 @@ SERVICES=(
   "chat_service"
   "corporate_service"
   "ledger_service"
+  "sales_agent_service"
 )
 
 # -------------------------------------------------------------------------------
