@@ -16,7 +16,13 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PROTECTED = ("store_service", "ledger_service", "media_service", "gateway_service")
+PROTECTED = (
+    "store_service",
+    "ledger_service",
+    "media_service",
+    "gateway_service",
+    "sales_agent_service",
+)
 
 # Tables owned by SwimBuddz business services that the detachable ledger_service
 # must NEVER query via raw SQL or ORM (ADR-023).

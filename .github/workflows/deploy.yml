@@ -85,6 +85,7 @@ jobs:
           alembic -c services/wallet_service/alembic.ini upgrade head
           alembic -c services/reporting_service/alembic.ini upgrade head
           alembic -c services/ledger_service/alembic.ini upgrade head
+          alembic -c services/sales_agent_service/alembic.ini upgrade head
 
       - name: Verify treasury migration upgrades and downgrade in test database
         run: |

@@ -662,7 +662,6 @@ services:
       - WEBHOOK_URL=https://${N8N_HOST:-n8n.swimbuddz.com}/
       - GENERIC_TIMEZONE=Africa/Lagos
       - TZ=Africa/Lagos
-      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
       - N8N_DIAGNOSTICS_ENABLED=false
       - N8N_PERSONALIZATION_ENABLED=false
     volumes:
