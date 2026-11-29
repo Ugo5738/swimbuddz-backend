@@ -15,7 +15,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 sys.path.append(str(PROJECT_ROOT))
 
 from libs.common.config import get_settings
-from libs.db.base import Base
 from services.sales_agent_service.models import (  # noqa: F401
     ChannelAccount,
     Conversation,
@@ -24,6 +23,7 @@ from services.sales_agent_service.models import (  # noqa: F401
     EvalRun,
     Message,
     Prospect,
+    SalesAgentBase,
     SalesOperator,
     SalesTenant,
     Skill,
@@ -37,7 +37,7 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = Base.metadata
+target_metadata = SalesAgentBase.metadata
 
 # Strictly isolated `sa_*` table namespace with ZERO cross-service foreign keys
 # (`ADR-027`). Extracting into a standalone Postgres DB later is one `pg_dump`.

@@ -14,13 +14,13 @@ import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
 from libs.common.datetime_utils import utc_now
-from libs.db.base import Base
 from services.sales_agent_service.app.main import create_app
 from services.sales_agent_service.evals.runner import run_tenant_eval_suite
 from services.sales_agent_service.models import (
     ChannelAccount,
     DraftReply,
     EvalCase,
+    SalesAgentBase,
 )
 from services.sales_agent_service.schemas.webhook import NormalizedInboundEvent
 from services.sales_agent_service.services.debouncer import (
@@ -83,10 +83,7 @@ class _SyncAsAsyncSession:
 async def sa_db():
     """Isolated SQLite DB containing ONLY `sa_*` tables (proves zero FK coupling)."""
     engine = create_engine("sqlite:///:memory:", future=True)
-    sa_tables = [
-        t for name, t in Base.metadata.tables.items() if name.startswith("sa_")
-    ]
-    Base.metadata.create_all(engine, tables=sa_tables)
+    SalesAgentBase.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     sync_session = factory()
     try:
@@ -97,6 +94,15 @@ async def sa_db():
 
 
 # ── 1. Detachment Architecture Invariant ─────────────────────────────────────
+
+
+def test_sales_agent_declarative_base_does_not_collide_with_academy_models():
+    """Isolated `SalesAgentBase` prevents ORM class collisions (e.g. `Skill`) across services."""
+    import services.academy_service.models  # noqa: F401
+    from sqlalchemy.orm import configure_mappers
+
+    configure_mappers()
+    assert all(name.startswith("sa_") for name in SalesAgentBase.metadata.tables.keys())
 
 
 def test_sales_agent_has_zero_cross_service_imports():
