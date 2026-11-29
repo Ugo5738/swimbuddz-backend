@@ -12,7 +12,6 @@ from datetime import datetime
 from typing import Any, Optional
 
 from libs.common.datetime_utils import utc_now
-from libs.db.base import Base
 from sqlalchemy import (
     Boolean,
     DateTime,
@@ -26,12 +25,22 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class SalesAgentBase(DeclarativeBase):
+    """Isolated SQLAlchemy declarative base for `sales_agent_service`.
+
+    Keeps the detachable service's mapper registry completely separate from
+    SwimBuddz's shared `libs.db.base.Base` so class names (e.g., `Skill`) never
+    collide with other services and standalone DB extraction has zero coupling.
+    """
+
 
 JSONType = JSONB().with_variant(JSON(), "sqlite")
 
 
-class SalesTenant(Base):
+class SalesTenant(SalesAgentBase):
     """A business onboarded onto the Sales Agent Harness (SwimBuddz = Tenant #1)."""
 
     __tablename__ = "sa_tenants"
@@ -100,7 +109,7 @@ class SalesTenant(Base):
     )
 
 
-class SalesOperator(Base):
+class SalesOperator(SalesAgentBase):
     """Thin operator identity mapped from external auth (Supabase JWT today)."""
 
     __tablename__ = "sa_operators"
@@ -131,7 +140,7 @@ class SalesOperator(Base):
     )
 
 
-class ChannelAccount(Base):
+class ChannelAccount(SalesAgentBase):
     """Connected social/messaging channel account (Instagram, WhatsApp, Simulator)."""
 
     __tablename__ = "sa_channel_accounts"
@@ -173,7 +182,7 @@ class ChannelAccount(Base):
     )
 
 
-class Prospect(Base):
+class Prospect(SalesAgentBase):
     """Structured memory for an external sales prospect (opaque external IDs only)."""
 
     __tablename__ = "sa_prospects"
@@ -218,7 +227,7 @@ class Prospect(Base):
     )
 
 
-class Conversation(Base):
+class Conversation(SalesAgentBase):
     """A messaging thread with a prospect on a specific channel account."""
 
     __tablename__ = "sa_conversations"
@@ -279,7 +288,7 @@ class Conversation(Base):
     )
 
 
-class Message(Base):
+class Message(SalesAgentBase):
     """Immutable log of every inbound/outbound message (idempotent on external_message_id)."""
 
     __tablename__ = "sa_messages"
@@ -323,7 +332,7 @@ class Message(Base):
     )
 
 
-class Skill(Base):
+class Skill(SalesAgentBase):
     """Logical modular skill container (e.g., `pricing_objection`, `academy_sales`)."""
 
     __tablename__ = "sa_skills"
@@ -358,7 +367,7 @@ class Skill(Base):
     )
 
 
-class SkillVersion(Base):
+class SkillVersion(SalesAgentBase):
     """Immutable versioned `SKILL.md` snapshot — production only promotes tested versions."""
 
     __tablename__ = "sa_skill_versions"
@@ -391,7 +400,7 @@ class SkillVersion(Base):
     )
 
 
-class DraftReply(Base):
+class DraftReply(SalesAgentBase):
     """Candidate agent response queued for Draft-and-Approve Copilot or auto-dispatched."""
 
     __tablename__ = "sa_drafts"
@@ -462,7 +471,7 @@ class DraftReply(Base):
     )
 
 
-class TurnTrace(Base):
+class TurnTrace(SalesAgentBase):
     """Local Postgres telemetry mirror of every agent turn (linked to Langfuse)."""
 
     __tablename__ = "sa_traces"
@@ -499,7 +508,7 @@ class TurnTrace(Base):
     )
 
 
-class EvalCase(Base):
+class EvalCase(SalesAgentBase):
     """Golden sales-conversation test case (from historical IG DMs or owner edits)."""
 
     __tablename__ = "sa_eval_cases"
@@ -540,7 +549,7 @@ class EvalCase(Base):
     )
 
 
-class EvalRun(Base):
+class EvalRun(SalesAgentBase):
     """Versioned offline evaluation run against a tenant's EvalCase corpus."""
 
     __tablename__ = "sa_eval_runs"

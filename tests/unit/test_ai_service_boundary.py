@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_PROVIDER_IMPORT_ROOTS = {
     Path("services/ai_service"),
     Path("libs/moderation"),
+    # ADR-027: detachable multi-tenant Sales Agent Harness wraps LLM calls strictly
+    # inside its single swappable `AgentRunner` adapter (zero coupling to `ai_service`).
+    Path("services/sales_agent_service/services/runner.py"),
 }
 PROVIDER_MODULES = {
     "anthropic",
