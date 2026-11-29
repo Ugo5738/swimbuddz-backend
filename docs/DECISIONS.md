@@ -682,6 +682,25 @@
 
 ---
 
+## ADR-027: Detachable Multi-Tenant Sales Agent Harness (`sales_agent_service`), Copilot Mode, Self-Hosted n8n & Langfuse Observability (29 November 2026)
+- **Status:** Settled & Enforced (Nov 2026)
+- **Context & Why:**
+  - Automating SwimBuddz’s Instagram/WhatsApp sales conversations requires structured prospect memory, live server-owned pricing/schedule reads, strict commercial & safety policy gates, owner teaching via draft edits, versioned modular skills, and replayable evaluations—capabilities that outgrow visual n8n prompt nodes.
+  - At the same time, running separate third-party infrastructure for a second stack on day one is unnecessary overhead, yet SwimBuddz must remain strictly **Tenant #1** so the harness can detach cleanly into a standalone multi-tenant product without a rewrite.
+- **Decision & Non-Negotiable Invariants:**
+  - **Detachable Microservice Core (`services/sales_agent_service`, port `8019`, queue `arq:sales_agent`):** Follows the `ledger_service` (`ADR-023`) isolation contract: zero Python imports from other `services/*`, zero database foreign keys to SwimBuddz tables, strict `sa_*` table prefix, independent Alembic version table (`alembic_version_sales_agent`), optional dedicated `SALES_AGENT_DATABASE_URL`, and `tenant_id` on every table from Migration #1.
+  - **SwimBuddz as Tenant #1 via HTTP/MCP Tools (Read-Only + Deep Links):** Live Academy cohorts/tuition, Club locations/plans, and upcoming sessions are queried strictly via HTTP/MCP adapters configured per tenant—never hardcoded in `SKILL.md` and never read directly from other services’ DB tables. The agent never directly mutates bookings (`create_booking`) or confirms payments; it converts via tracked deep links.
+  - **Replaceable `AgentRunner` Engine + Postgres Source of Truth:** The LLM/tool loop sits behind one narrow `AgentRunner` interface (default `litellm`, provider-agnostic); Postgres owns all conversation state, prospect memory, versioned `SKILL.md` playbooks, drafts, owner edits, and eval cases—never locked inside a vendor’s managed session store.
+  - **Draft-and-Approve Copilot First + Deterministic Policy Gate:** Tenants default to `autonomy_mode = "copilot"` (100% owner review before Meta Send API dispatch) with an explicit per-intent `selective_auto` dial unlocked only when `confidence >= threshold` and zero policy flags trigger. Hard deterministic post-LLM checks enforce `ADR-002` (no unauthorized discounts), `ADR-003` (payment proof screenshot block—never confirm transfers in DM), `ADR-005` (Club Readiness Assessment gate), `ADR-007`/`ADR-018` (live location-specific tuition accuracy), `ADR-010` (no 1-on-1 promises at group pricing or invented durations), Meta’s 24-hour messaging window, 5-second Redis burst debouncing, and echo-based automatic human-takeover pause.
+  - **Controlled Offline Learning (Production Never Self-Modifies):** Owner edits and historical SwimBuddz IG DMs feed `sa_eval_cases`; new `SKILL.md` versions are tested offline via deterministic + rubric evals and explicitly promoted/rolled back—never auto-rewritten in production.
+  - **External Tooling & Alerts:** Self-hosted **n8n Community Edition** runs in Docker (`mem_limit: 512m`) at the outer edge receiving signed domain webhooks for external integrations (CRM, Sheets, Slack). **Langfuse Cloud Free Tier (Hobby)** provides trace/span/feedback observability via existing `LANGFUSE_*` env vars (0 MB VPS RAM). Operator draft alerts ship with **Email active (Brevo HTTPS)** and **Telegram Bot wired & dormant** (`SALES_AGENT_TELEGRAM_ENABLED=false`) ready to flip on later.
+- **Canonical Docs & Code:**
+  - `docs/design/SALES_AGENT_HARNESS_DESIGN.md`
+  - `swimbuddz-backend/services/sales_agent_service/`
+  - `swimbuddz-frontend/src/app/(admin)/admin/sales-agent/page.tsx`
+
+---
+
 ## Template for Adding New Decisions
 
 Whenever a new product, pricing, accounting, curriculum, or architectural decision is made during a conversation, append a new `ADR-XXX` entry using this structure:

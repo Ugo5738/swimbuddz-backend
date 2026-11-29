@@ -785,6 +785,22 @@ def create_app() -> FastAPI:
         )
 
     # ==================================================================
+    # SALES AGENT HARNESS PROXY (ADR-027 — detachable multi-tenant core)
+    # ==================================================================
+    # Routes both Meta webhooks (/api/v1/sales-agent/webhooks/*, preserving raw
+    # body bytes + X-Hub-Signature-256) and Admin Copilot Inbox routes
+    # (/api/v1/sales-agent/admin/*) to sales-agent-service (:8019).
+    @app.api_route(
+        "/api/v1/sales-agent/{path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    )
+    async def proxy_sales_agent(path: str, request: Request):
+        """Proxy all /api/v1/sales-agent/* requests to sales agent harness service."""
+        return await proxy_request(
+            clients.sales_agent_client, f"/{path}", request
+        )
+
+    # ==================================================================
     # WEATHER SERVICE PROXY
     # ==================================================================
     # Member/authenticated read surface — cached forecast for coordinates or a

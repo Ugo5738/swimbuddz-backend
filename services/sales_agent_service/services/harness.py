@@ -1,0 +1,799 @@
+"""Core Sales Agent Harness orchestrator (`ADR-027`).
+
+Owns the end-to-end turn lifecycle:
+1. `ingest_normalized_event` — idempotent message capture, echo human-takeover pause,
+   Meta 24h window tracking, and 5s debounced ARQ enqueue.
+2. `process_conversation_turn` — loads unprocessed inbound burst + context + active
+   `SKILL.md` versions, calls the swappable `AgentRunner`, runs deterministic `PolicyGate`,
+   emits Langfuse trace + n8n webhook, and either queues a Draft + sends Email/Telegram
+   alert (Copilot default) or auto-sends (Selective Auto when clean).
+3. `approve_and_send_draft` & `reject_draft` — owner Copilot review actions that record
+   owner edits, update Langfuse feedback scores, optionally promote an edit into a golden
+   `EvalCase`, and dispatch via Meta Graph API (or record cleanly for simulator threads).
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import timedelta
+from typing import Any, Optional
+
+from libs.common.config import get_settings
+from libs.common.datetime_utils import utc_now
+from libs.common.logging import get_logger
+from services.sales_agent_service.models import (
+    ChannelAccount,
+    Conversation,
+    DraftReply,
+    EvalCase,
+    Message,
+    Prospect,
+    SalesTenant,
+    Skill,
+    SkillVersion,
+    TurnTrace,
+)
+from services.sales_agent_service.schemas.webhook import NormalizedInboundEvent
+from services.sales_agent_service.services.debouncer import (
+    acquire_conversation_lock,
+    enqueue_debounced_turn,
+    is_latest_burst_generation,
+    release_conversation_lock,
+)
+from services.sales_agent_service.services.meta_client import send_instagram_dm
+from services.sales_agent_service.services.notifications import (
+    emit_n8n_event,
+    send_email_draft_alert,
+    send_telegram_draft_alert,
+)
+from services.sales_agent_service.services.observability import (
+    record_owner_feedback_score,
+    record_turn_trace,
+)
+from services.sales_agent_service.services.policy_gate import evaluate_policy_gate
+from services.sales_agent_service.services.runner import (
+    ActiveSkillSnippet,
+    AgentRunner,
+    LiteLLMAgentRunner,
+    TurnContext,
+    infer_candidate_intents,
+)
+from services.sales_agent_service.services.tool_provider import (
+    get_tool_provider_for_tenant,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = get_logger(__name__)
+
+
+async def _load_selected_skills(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    candidate_intents: list[str],
+) -> list[ActiveSkillSnippet]:
+    """Progressive skill disclosure: load `always_include` + intent-matched active versions."""
+    skills = list(
+        (await db.scalars(select(Skill).where(Skill.tenant_id == tenant_id))).all()
+    )
+    selected_ids: list[tuple[Skill, uuid.UUID]] = []
+    intent_set = set(candidate_intents)
+    for skill in skills:
+        if not skill.active_version_id:
+            continue
+        triggers = set(skill.trigger_intents_json or [])
+        if skill.always_include or bool(triggers & intent_set):
+            selected_ids.append((skill, skill.active_version_id))
+
+    if not selected_ids:
+        return []
+
+    ver_ids = [vid for _, vid in selected_ids]
+    versions = {
+        v.id: v
+        for v in (
+            await db.scalars(select(SkillVersion).where(SkillVersion.id.in_(ver_ids)))
+        ).all()
+    }
+    snippets: list[ActiveSkillSnippet] = []
+    for skill, vid in selected_ids:
+        ver = versions.get(vid)
+        if ver:
+            snippets.append(
+                ActiveSkillSnippet(
+                    slug=skill.slug,
+                    version=ver.version,
+                    title=skill.title,
+                    markdown_body=ver.markdown_body,
+                )
+            )
+    return snippets
+
+
+async def _resolve_channel_and_tenant(
+    db: AsyncSession, event: NormalizedInboundEvent
+) -> Optional[tuple[ChannelAccount, SalesTenant]]:
+    channel = await db.scalar(
+        select(ChannelAccount).where(
+            ChannelAccount.platform == event.platform,
+            ChannelAccount.external_account_id == event.external_account_id,
+            ChannelAccount.is_active.is_(True),
+        )
+    )
+    if channel is None:
+        # Fallback: match sole active tenant & auto-register channel on first webhook
+        tenants = list(
+            (await db.scalars(select(SalesTenant).where(SalesTenant.is_active.is_(True)).limit(2))).all()
+        )
+        if len(tenants) != 1:
+            logger.warning(
+                "Unrecognized Meta channel %s/%s and cannot disambiguate tenant",
+                event.platform,
+                event.external_account_id,
+            )
+            return None
+        tenant = tenants[0]
+        channel = ChannelAccount(
+            tenant_id=tenant.id,
+            platform=event.platform,
+            external_account_id=event.external_account_id,
+            display_name=f"{tenant.name} {event.platform.title()}",
+            is_active=True,
+        )
+        db.add(channel)
+        await db.flush()
+        return channel, tenant
+
+    tenant = await db.scalar(
+        select(SalesTenant).where(
+            SalesTenant.id == channel.tenant_id, SalesTenant.is_active.is_(True)
+        )
+    )
+    if tenant is None:
+        return None
+    return channel, tenant
+
+
+async def ingest_normalized_event(
+    db: AsyncSession,
+    event: NormalizedInboundEvent,
+    *,
+    process_immediately_if_no_worker: bool = False,
+    runner: Optional[AgentRunner] = None,
+) -> dict[str, Any]:
+    """Ingest one Meta/simulator event idempotently and trigger debounced turn or takeover pause."""
+    resolved = await _resolve_channel_and_tenant(db, event)
+    if resolved is None:
+        return {"status": "ignored", "reason": "unknown_channel_account"}
+    channel, tenant = resolved
+
+    # Idempotency check on external_message_id
+    existing_msg = await db.scalar(
+        select(Message).where(
+            Message.tenant_id == tenant.id,
+            Message.external_message_id == event.external_message_id,
+        )
+    )
+    if existing_msg is not None:
+        return {"status": "duplicate", "message_id": str(existing_msg.id)}
+
+    # Upsert Prospect
+    prospect = await db.scalar(
+        select(Prospect).where(
+            Prospect.tenant_id == tenant.id,
+            Prospect.platform == event.platform,
+            Prospect.external_user_id == event.external_user_id,
+        )
+    )
+    if prospect is None:
+        prospect = Prospect(
+            tenant_id=tenant.id,
+            platform=event.platform,
+            external_user_id=event.external_user_id,
+            handle=event.sender_handle,
+            display_name=event.sender_name,
+            stage="new",
+            facts_json={},
+        )
+        db.add(prospect)
+        await db.flush()
+    else:
+        if event.sender_handle and not prospect.handle:
+            prospect.handle = event.sender_handle
+        if event.sender_name and not prospect.display_name:
+            prospect.display_name = event.sender_name
+
+    # Upsert Conversation
+    conv = await db.scalar(
+        select(Conversation).where(
+            Conversation.tenant_id == tenant.id,
+            Conversation.channel_account_id == channel.id,
+            Conversation.external_thread_id == event.external_thread_id,
+        )
+    )
+    if conv is None:
+        conv = Conversation(
+            tenant_id=tenant.id,
+            channel_account_id=channel.id,
+            prospect_id=prospect.id,
+            external_thread_id=event.external_thread_id,
+            status="open",
+        )
+        db.add(conv)
+        await db.flush()
+
+    now = event.timestamp or utc_now()
+
+    # Handle Echo (human manually replied in Instagram mobile/desktop app!)
+    if event.is_echo:
+        # Check if this echo corresponds to an outbound message our own bot just sent
+        sent_by_bot = await db.scalar(
+            select(DraftReply.id).where(
+                DraftReply.tenant_id == tenant.id,
+                DraftReply.outbound_message_id == event.external_message_id,
+            )
+        )
+        if sent_by_bot is not None:
+            return {"status": "ignored", "reason": "own_bot_echo"}
+
+        msg = Message(
+            tenant_id=tenant.id,
+            conversation_id=conv.id,
+            external_message_id=event.external_message_id,
+            direction="outbound",
+            sender_type="human_owner",
+            text=event.text,
+            media_type=event.media_type,
+            media_url=event.media_url,
+            is_processed=True,
+            raw_payload_json=event.raw_payload,
+        )
+        db.add(msg)
+        conv.status = "human_takeover"
+        conv.human_takeover_until = now + timedelta(
+            minutes=tenant.human_takeover_cooldown_minutes
+        )
+        conv.last_message_preview = (event.text or f"[{event.media_type or 'media'}]")[:280]
+        await db.commit()
+        return {
+            "status": "human_takeover_recorded",
+            "conversation_id": str(conv.id),
+            "paused_until": conv.human_takeover_until.isoformat(),
+        }
+
+    # Standard inbound prospect message
+    msg = Message(
+        tenant_id=tenant.id,
+        conversation_id=conv.id,
+        external_message_id=event.external_message_id,
+        direction="inbound",
+        sender_type="prospect",
+        text=event.text,
+        media_type=event.media_type,
+        media_url=event.media_url,
+        is_processed=False,
+        raw_payload_json=event.raw_payload,
+    )
+    db.add(msg)
+    conv.last_inbound_at = now
+    conv.window_expires_at = now + timedelta(hours=24)
+    conv.last_message_preview = (event.text or f"[{event.media_type or 'media'}]")[:280]
+    await db.commit()
+
+    # Respect active human takeover cooldown
+    if conv.human_takeover_until is not None:
+        pause_until = conv.human_takeover_until
+        compare_now = now.replace(tzinfo=None) if pause_until.tzinfo is None else now
+        if compare_now < pause_until:
+            return {
+                "status": "paused_human_takeover",
+                "conversation_id": str(conv.id),
+                "message_id": str(msg.id),
+            }
+
+    if process_immediately_if_no_worker:
+        draft = await process_conversation_turn(
+            db, conv.id, expected_generation=None, runner=runner
+        )
+        return {
+            "status": "processed_inline",
+            "conversation_id": str(conv.id),
+            "draft_id": str(draft.id) if draft else None,
+        }
+
+    token, enqueued = await enqueue_debounced_turn(
+        str(conv.id), debounce_seconds=tenant.debounce_seconds
+    )
+    if not enqueued:
+        draft = await process_conversation_turn(
+            db, conv.id, expected_generation=token, runner=runner
+        )
+        return {
+            "status": "processed_inline_fallback",
+            "conversation_id": str(conv.id),
+            "draft_id": str(draft.id) if draft else None,
+        }
+
+    return {
+        "status": "enqueued",
+        "conversation_id": str(conv.id),
+        "message_id": str(msg.id),
+        "debounce_token": token,
+    }
+
+
+async def _dispatch_outbound_reply(
+    *,
+    tenant: SalesTenant,
+    channel: ChannelAccount,
+    prospect: Prospect,
+    text: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Send text via Meta Graph API (or simulate cleanly on simulator channel)."""
+    if channel.platform == "simulator":
+        return f"sim_out_{uuid.uuid4().hex[:12]}", None
+
+    if channel.platform == "instagram":
+        settings = get_settings()
+        token = (
+            (channel.access_token or "").strip()
+            or (getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or "").strip()
+        )
+        if not token:
+            return None, "Instagram access token is not configured for this channel."
+        try:
+            res = await send_instagram_dm(
+                recipient_id=prospect.external_user_id,
+                text=text,
+                access_token=token,
+                account_id="me",
+                api_host=channel.api_host or "graph.facebook.com",
+            )
+            return str(res.get("message_id") or f"ig_{uuid.uuid4().hex[:12]}"), None
+        except Exception as exc:
+            return None, str(exc)
+
+    return None, f"Unsupported channel platform: {channel.platform}"
+
+
+async def process_conversation_turn(
+    db: AsyncSession,
+    conversation_id: uuid.UUID,
+    *,
+    expected_generation: Optional[str] = None,
+    runner: Optional[AgentRunner] = None,
+) -> Optional[DraftReply]:
+    """Coalesce unprocessed inbound messages, run the harness + policy gate, and draft or send."""
+    if expected_generation is not None:
+        if not await is_latest_burst_generation(str(conversation_id), expected_generation):
+            logger.info("Skipping stale debounced turn for conversation %s", conversation_id)
+            return None
+
+    lock_token = await acquire_conversation_lock(str(conversation_id))
+    if lock_token is None:
+        logger.info("Conversation %s locked by another worker; skipping", conversation_id)
+        return None
+
+    try:
+        conv = await db.scalar(select(Conversation).where(Conversation.id == conversation_id))
+        if conv is None:
+            return None
+        tenant = await db.scalar(select(SalesTenant).where(SalesTenant.id == conv.tenant_id))
+        if tenant is None or not tenant.is_active:
+            return None
+
+        unprocessed = list(
+            (
+                await db.scalars(
+                    select(Message)
+                    .where(
+                        Message.conversation_id == conv.id,
+                        Message.direction == "inbound",
+                        Message.is_processed.is_(False),
+                    )
+                    .order_by(Message.created_at.asc())
+                )
+            ).all()
+        )
+        if not unprocessed:
+            return None
+
+        combined_text = "\n".join(
+            (m.transcript_text or m.text or f"[Sent {m.media_type}]").strip()
+            for m in unprocessed
+            if (m.transcript_text or m.text or m.media_type)
+        )
+        last_media_type = next(
+            (m.media_type for m in reversed(unprocessed) if m.media_type), None
+        )
+
+        # Load prior conversation history (excluding current unprocessed burst)
+        unprocessed_ids = {m.id for m in unprocessed}
+        all_msgs = list(
+            (
+                await db.scalars(
+                    select(Message)
+                    .where(Message.conversation_id == conv.id)
+                    .order_by(Message.created_at.asc())
+                )
+            ).all()
+        )
+        history: list[dict[str, str]] = []
+        for m in all_msgs:
+            if m.id in unprocessed_ids:
+                continue
+            content = (m.transcript_text or m.text or "").strip()
+            if not content:
+                continue
+            role = "user" if m.direction == "inbound" else "assistant"
+            history.append({"role": role, "content": content})
+
+        prospect = conv.prospect
+        facts = dict(prospect.facts_json or {})
+        candidate_intents = infer_candidate_intents(combined_text, facts)
+        active_skills = await _load_selected_skills(db, tenant.id, candidate_intents)
+
+        ctx = TurnContext(
+            tenant_slug=tenant.slug,
+            tenant_name=tenant.name,
+            model_name=tenant.model_name,
+            prospect_handle=prospect.handle,
+            prospect_name=prospect.display_name,
+            prospect_facts=facts,
+            conversation_history=history,
+            inbound_text=combined_text,
+            inbound_media_type=last_media_type,
+            skills=active_skills,
+        )
+
+        tool_provider = get_tool_provider_for_tenant(
+            tool_adapter=tenant.tool_adapter,
+            tool_base_url=tenant.tool_base_url,
+            public_web_url=tenant.public_web_url,
+        )
+        active_runner = runner or LiteLLMAgentRunner()
+        proposal = await active_runner.run_turn(ctx, tool_provider)
+
+        # Merge newly extracted lead facts onto Prospect
+        merged_facts = dict(facts)
+        for k, v in (proposal.extracted_facts or {}).items():
+            if v:
+                merged_facts[k] = v
+        if merged_facts != facts:
+            prospect.facts_json = merged_facts
+            if merged_facts.get("stage"):
+                prospect.stage = str(merged_facts["stage"])
+            elif prospect.stage == "new":
+                prospect.stage = "qualifying"
+
+        # Deterministic Policy Gate
+        policy = evaluate_policy_gate(
+            proposed_text=proposal.proposed_text,
+            inbound_text=combined_text,
+            inbound_media_type=last_media_type,
+            intent=proposal.intent,
+            confidence=proposal.confidence,
+            prospect_facts=merged_facts,
+            tools_called=proposal.tools_called,
+            autonomy_mode=tenant.autonomy_mode,
+            auto_send_intents=list(tenant.auto_send_intents_json or []),
+            auto_send_min_confidence=float(tenant.auto_send_min_confidence),
+            escalation_requested=proposal.escalation_requested,
+            window_expires_at=conv.window_expires_at,
+        )
+
+        skills_used_meta = [
+            {"slug": s.slug, "version": s.version, "title": s.title}
+            for s in active_skills
+        ]
+
+        # Emit Langfuse Cloud trace (safe no-op if unconfigured)
+        langfuse_trace_id = record_turn_trace(
+            tenant_slug=tenant.slug,
+            conversation_id=str(conv.id),
+            prospect_handle=prospect.handle or prospect.external_user_id,
+            inbound_text=combined_text,
+            proposed_text=proposal.proposed_text,
+            model_name=proposal.model_name or tenant.model_name,
+            intent=proposal.intent,
+            confidence=proposal.confidence,
+            skills_used=skills_used_meta,
+            tools_called=proposal.tools_called,
+            policy_flags=policy.flags,
+            prompt_tokens=proposal.prompt_tokens,
+            completion_tokens=proposal.completion_tokens,
+            latency_ms=proposal.latency_ms,
+        )
+
+        draft = DraftReply(
+            tenant_id=tenant.id,
+            conversation_id=conv.id,
+            trigger_message_ids_json=[str(m.id) for m in unprocessed],
+            proposed_text=proposal.proposed_text,
+            intent=proposal.intent,
+            confidence=proposal.confidence,
+            reasoning_summary=f"{proposal.reasoning_summary} ({policy.decision_reason})".strip(),
+            skills_used_json=skills_used_meta,
+            tools_called_json=proposal.tools_called,
+            extracted_facts_json=proposal.extracted_facts,
+            policy_flags_json=policy.flags,
+            approval_status="pending",
+            langfuse_trace_id=langfuse_trace_id,
+        )
+        db.add(draft)
+        await db.flush()
+
+        # Mark inbound burst processed
+        for m in unprocessed:
+            m.is_processed = True
+
+        # Local trace mirror in Postgres
+        db.add(
+            TurnTrace(
+                tenant_id=tenant.id,
+                draft_id=draft.id,
+                model_name=proposal.model_name or tenant.model_name,
+                prompt_tokens=proposal.prompt_tokens,
+                completion_tokens=proposal.completion_tokens,
+                latency_ms=proposal.latency_ms,
+                langfuse_trace_id=langfuse_trace_id,
+                skill_versions_json=skills_used_meta,
+                trace_payload_json={
+                    "intent": proposal.intent,
+                    "confidence": proposal.confidence,
+                    "policy_flags": policy.flags,
+                    "decision_reason": policy.decision_reason,
+                },
+            )
+        )
+
+        if policy.should_auto_send:
+            ext_id, err = await _dispatch_outbound_reply(
+                tenant=tenant,
+                channel=conv.channel_account,
+                prospect=prospect,
+                text=proposal.proposed_text,
+            )
+            if err:
+                draft.approval_status = "send_failed"
+                draft.send_error = err
+                conv.status = "waiting_approval"
+            else:
+                draft.approval_status = "auto_sent"
+                draft.final_sent_text = proposal.proposed_text
+                draft.outbound_message_id = ext_id
+                draft.reviewed_by = "system:selective_auto"
+                draft.reviewed_at = utc_now()
+                conv.status = "open"
+                db.add(
+                    Message(
+                        tenant_id=tenant.id,
+                        conversation_id=conv.id,
+                        external_message_id=ext_id,
+                        direction="outbound",
+                        sender_type="agent",
+                        text=proposal.proposed_text,
+                        is_processed=True,
+                    )
+                )
+                record_owner_feedback_score(
+                    trace_id=langfuse_trace_id, approval_status="auto_sent"
+                )
+        else:
+            conv.status = "waiting_approval"
+
+        await db.commit()
+
+        # Post-commit side effects: operator alerts & self-hosted n8n event webhook
+        prospect_label = prospect.handle or prospect.display_name or prospect.external_user_id
+        review_url = f"{tenant.public_web_url.rstrip('/')}/admin/sales-agent?draft={draft.id}"
+
+        if draft.approval_status == "pending":
+            sent_any = False
+            if tenant.email_alerts_enabled and tenant.alert_emails_json:
+                ok_email = await send_email_draft_alert(
+                    recipients=list(tenant.alert_emails_json),
+                    tenant_name=tenant.name,
+                    prospect_label=prospect_label,
+                    inbound_preview=combined_text,
+                    proposed_text=draft.proposed_text,
+                    intent=draft.intent,
+                    confidence=draft.confidence,
+                    policy_flags=list(draft.policy_flags_json or []),
+                    review_url=review_url,
+                )
+                sent_any = sent_any or ok_email
+            ok_tg = await send_telegram_draft_alert(
+                tenant_telegram_enabled=tenant.telegram_enabled,
+                chat_id=tenant.telegram_chat_id,
+                tenant_name=tenant.name,
+                prospect_label=prospect_label,
+                inbound_preview=combined_text,
+                proposed_text=draft.proposed_text,
+                intent=draft.intent,
+                policy_flags=list(draft.policy_flags_json or []),
+                review_url=review_url,
+            )
+            sent_any = sent_any or ok_tg
+            if sent_any:
+                draft.alert_sent_at = utc_now()
+                await db.commit()
+
+        event_name = (
+            "escalation.triggered"
+            if proposal.escalation_requested or policy.flags
+            else ("draft.auto_sent" if draft.approval_status == "auto_sent" else "draft.created")
+        )
+        await emit_n8n_event(
+            webhook_url=tenant.n8n_webhook_url,
+            event_type=event_name,
+            tenant_slug=tenant.slug,
+            payload={
+                "draft_id": str(draft.id),
+                "conversation_id": str(conv.id),
+                "prospect": prospect_label,
+                "intent": draft.intent,
+                "confidence": draft.confidence,
+                "approval_status": draft.approval_status,
+                "policy_flags": draft.policy_flags_json,
+                "facts": merged_facts,
+                "review_url": review_url,
+            },
+        )
+        return draft
+    finally:
+        await release_conversation_lock(str(conversation_id), lock_token)
+
+
+async def approve_and_send_draft(
+    db: AsyncSession,
+    *,
+    tenant: SalesTenant,
+    draft_id: uuid.UUID,
+    operator_email: str,
+    edited_text: Optional[str] = None,
+    owner_edit_reason: Optional[str] = None,
+    promote_to_eval: bool = False,
+    eval_title: Optional[str] = None,
+) -> DraftReply:
+    """Approve (optionally with owner edits), dispatch via channel API, and score Langfuse."""
+    draft = await db.scalar(
+        select(DraftReply).where(
+            DraftReply.id == draft_id, DraftReply.tenant_id == tenant.id
+        )
+    )
+    if draft is None:
+        raise ValueError("Draft not found")
+    if draft.approval_status not in {"pending", "send_failed"}:
+        raise ValueError(f"Draft cannot be approved from status '{draft.approval_status}'")
+
+    conv = await db.scalar(select(Conversation).where(Conversation.id == draft.conversation_id))
+    if conv is None:
+        raise ValueError("Conversation not found")
+
+    final_text = (edited_text if edited_text is not None else draft.proposed_text).strip()
+    if not final_text:
+        raise ValueError("Reply text cannot be empty")
+    was_edited = final_text != draft.proposed_text.strip()
+
+    ext_id, err = await _dispatch_outbound_reply(
+        tenant=tenant,
+        channel=conv.channel_account,
+        prospect=conv.prospect,
+        text=final_text,
+    )
+    draft.final_sent_text = final_text
+    draft.reviewed_by = operator_email
+    draft.reviewed_at = utc_now()
+    draft.owner_edit_reason = owner_edit_reason
+
+    if err:
+        draft.approval_status = "send_failed"
+        draft.send_error = err
+        await db.commit()
+        return draft
+
+    draft.approval_status = "edited_and_approved" if was_edited else "approved"
+    draft.outbound_message_id = ext_id
+    draft.send_error = None
+    conv.status = "open"
+    conv.last_message_preview = final_text[:280]
+
+    db.add(
+        Message(
+            tenant_id=tenant.id,
+            conversation_id=conv.id,
+            external_message_id=ext_id,
+            direction="outbound",
+            sender_type="human_owner" if was_edited else "agent",
+            text=final_text,
+            is_processed=True,
+        )
+    )
+
+    if promote_to_eval:
+        trigger_msgs = list(
+            (
+                await db.scalars(
+                    select(Message)
+                    .where(Message.conversation_id == conv.id, Message.direction == "inbound")
+                    .order_by(Message.created_at.desc())
+                    .limit(1)
+                )
+            ).all()
+        )
+        prospect_msg = trigger_msgs[0].text if trigger_msgs else "(inbound message)"
+        db.add(
+            EvalCase(
+                tenant_id=tenant.id,
+                source_draft_id=draft.id,
+                title=eval_title or f"Owner edit ({draft.intent})",
+                category=draft.intent,
+                prospect_message=prospect_msg or "",
+                context_facts_json=dict(conv.prospect.facts_json or {}),
+                expected_behaviors_json=[owner_edit_reason] if owner_edit_reason else [],
+                forbidden_behaviors_json=[],
+                reference_reply=final_text,
+            )
+        )
+
+    await db.commit()
+
+    record_owner_feedback_score(
+        trace_id=draft.langfuse_trace_id,
+        approval_status=draft.approval_status,
+        owner_edit_reason=owner_edit_reason,
+    )
+    await emit_n8n_event(
+        webhook_url=tenant.n8n_webhook_url,
+        event_type="draft.approved",
+        tenant_slug=tenant.slug,
+        payload={
+            "draft_id": str(draft.id),
+            "conversation_id": str(conv.id),
+            "was_edited": was_edited,
+            "reviewed_by": operator_email,
+            "intent": draft.intent,
+        },
+    )
+    return draft
+
+
+async def reject_draft(
+    db: AsyncSession,
+    *,
+    tenant: SalesTenant,
+    draft_id: uuid.UUID,
+    operator_email: str,
+    reason: Optional[str] = None,
+    pause_ai_minutes: Optional[int] = None,
+) -> DraftReply:
+    """Reject a draft without sending anything to the prospect."""
+    draft = await db.scalar(
+        select(DraftReply).where(
+            DraftReply.id == draft_id, DraftReply.tenant_id == tenant.id
+        )
+    )
+    if draft is None:
+        raise ValueError("Draft not found")
+
+    draft.approval_status = "rejected"
+    draft.reviewed_by = operator_email
+    draft.reviewed_at = utc_now()
+    draft.owner_edit_reason = reason
+
+    conv = await db.scalar(select(Conversation).where(Conversation.id == draft.conversation_id))
+    if conv is not None:
+        if pause_ai_minutes and pause_ai_minutes > 0:
+            conv.status = "human_takeover"
+            conv.human_takeover_until = utc_now() + timedelta(minutes=pause_ai_minutes)
+        else:
+            conv.status = "open"
+
+    await db.commit()
+    record_owner_feedback_score(
+        trace_id=draft.langfuse_trace_id,
+        approval_status="rejected",
+        owner_edit_reason=reason,
+    )
+    return draft

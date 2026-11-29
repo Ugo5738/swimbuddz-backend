@@ -382,6 +382,9 @@ jobs:
           - context: .
             dockerfile: ./services/corporate_service/Dockerfile
             image: swimbuddz-corporate-service
+          - context: .
+            dockerfile: ./services/sales_agent_service/Dockerfile
+            image: swimbuddz-sales-agent-service
 
     steps:
       - uses: actions/checkout@v4
