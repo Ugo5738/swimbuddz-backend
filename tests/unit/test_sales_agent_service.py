@@ -257,7 +257,7 @@ def test_policy_gate_blocks_payment_receipt_and_confirmation():
 
 def test_policy_gate_blocks_wrong_location_price_and_discounts():
     res = evaluate_policy_gate(
-        proposed_text="For Victoria Island it is ₦165,000 and I can give you a 20% off discount!",
+        proposed_text="For Victoria Island it is ₦187,250 and I can give you a 20% off discount!",
         inbound_text="How much in VI?",
         inbound_media_type=None,
         intent="academy_sales",
@@ -268,7 +268,10 @@ def test_policy_gate_blocks_wrong_location_price_and_discounts():
                 "name": "get_live_academy_cohorts",
                 "result": {
                     "source": "live_api",
-                    "cohorts": [{"location": "Victoria Island", "tuition_ngn": 240000}],
+                    "cohorts": [
+                        {"location": "Victoria Island", "tuition_ngn": 262750},
+                        {"location": "Yaba", "tuition_ngn": 187250},
+                    ],
                 },
             }
         ],
@@ -276,10 +279,39 @@ def test_policy_gate_blocks_wrong_location_price_and_discounts():
         auto_send_intents=["academy_sales"],
         auto_send_min_confidence=0.80,
     )
-    assert "wrong_location_price_mainland_quoted_for_vi" in res.flags
+    assert "wrong_location_price" in res.flags
     assert "forbidden_ad_hoc_discount" in res.flags
     assert any(f.startswith("unverified_price_quoted") for f in res.flags)
     assert res.should_auto_send is False
+
+
+@pytest.mark.parametrize("tuition", [0, 850, 125_000, 165_000, 240_000, 287_500])
+def test_policy_gate_accepts_the_current_cohort_price_at_any_location(tuition):
+    result = evaluate_policy_gate(
+        proposed_text=f"We can do ₦{tuition:,} for this cohort.",
+        inbound_text="How much are VI beginner lessons?",
+        inbound_media_type=None,
+        intent="academy_sales",
+        confidence=0.95,
+        prospect_facts={"location": "victoria_island"},
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {
+                    "source": "live_api",
+                    "cohorts": [
+                        {"location": "Victoria Island", "tuition_ngn": tuition}
+                    ],
+                },
+            }
+        ],
+        autonomy_mode="selective_auto",
+        auto_send_intents=["academy_sales"],
+        auto_send_min_confidence=0.85,
+    )
+
+    assert result.flags == []
+    assert result.should_auto_send
 
 
 def test_policy_gate_blocks_club_readiness_bypass_and_invented_plan():

@@ -2291,7 +2291,7 @@ Internal service-to-service read summaries (`require_service_role`):
 
 Detachable multi-tenant AI Sales Agent Harness proxied via `gateway_service` at `/api/v1/sales-agent/*` (raw bytes + `X-Hub-Signature-256` preserved):
 
-The Sales Copilot reads `GET /api/v1/academy/cohorts/enrollable` through the tenant HTTP gateway. The cohort response includes `effective_tuition_ngn` and `effective_membership_policy` on enrollable/open lists, computed by Academy using its enrollment rules, alongside `post_graduation_club_bridge_months`. The Copilot quotes only matched live cohort results and uses plain text for Instagram dispatch.
+The Sales Copilot reads `GET /api/v1/academy/cohorts/enrollable` through the tenant HTTP gateway. The cohort response includes `effective_tuition_ngn` and `effective_membership_policy` on enrollable/open lists, computed by Academy using its enrollment rules, alongside `post_graduation_club_bridge_months`. The Copilot checks every Academy quote against matching live cohort tuition and uses plain text for Instagram dispatch.
 
 - `GET /api/v1/sales-agent/webhooks/meta` (public Meta verification): verifies `hub.mode=subscribe` and `hub.verify_token` against `META_WEBHOOK_VERIFY_TOKEN`, echoing bare `hub.challenge` as `text/plain`.
 - `POST /api/v1/sales-agent/webhooks/meta` (public Meta webhook): verifies `X-Hub-Signature-256` HMAC-SHA256 with `META_APP_SECRET`, deduplicates on `external_message_id`, pauses AI on human-owner echo replies, and enqueues debounced turns on `arq:sales_agent`.

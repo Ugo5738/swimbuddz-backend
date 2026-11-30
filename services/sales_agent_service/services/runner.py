@@ -389,7 +389,8 @@ class LiteLLMAgentRunner:
             intent = "club_sales"
             conf = 0.88
         elif any(
-            k in low for k in ("discount", "expensive", "110k", "one month", "1 month")
+            k in low
+            for k in ("discount", "expensive", "cheaper", "one month", "1 month")
         ):
             cohorts = await tool_provider.get_live_academy_cohorts(location=loc)
             tools_called.append(
