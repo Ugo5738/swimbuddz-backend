@@ -4,17 +4,19 @@ Strict detachment rule (`ADR-027`):
 - ZERO imports from `services.academy_service`, `services.members_service`, or
   `services.sessions_service`.
 - Live pricing, cohort availability, Club overview, and tracked deep links are
-  fetched strictly over HTTP from `tenant.tool_base_url` (e.g. `http://gateway-service:8000`
+  fetched strictly over HTTP from `tenant.tool_base_url` (e.g. `http://gateway:8000`
   today, `https://api.swimbuddz.com` after detachment).
 - Read-only catalog tools + tracked deep links only (NO `create_booking` or payment mutations).
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional, Protocol
 from urllib.parse import urlencode
 
 import httpx
+from libs.common.config import get_settings
 from libs.common.logging import get_logger
 
 logger = get_logger(__name__)
@@ -40,32 +42,6 @@ class TenantToolProvider(Protocol):
     ) -> dict[str, Any]: ...
 
 
-# Canonical baseline facts used ONLY as a clearly tagged fallback if the live
-# HTTP catalog endpoint is unreachable during local dev / tests.
-_SWIMBUDDZ_FALLBACK_COHORTS = [
-    {
-        "location": "Mainland (Festac / Ikeja / Yaba)",
-        "program": "Beginner Freestyle Academy (12-session small-group cohort, 4-6 learners/coach)",
-        "tuition_ngn": 165000,
-        "membership_policy": "included",
-        "format": "small_group_cohort",
-    },
-    {
-        "location": "Victoria Island",
-        "program": "Beginner Freestyle Academy (12-session small-group cohort, 4-6 learners/coach)",
-        "tuition_ngn": 240000,
-        "membership_policy": "included",
-        "format": "small_group_cohort",
-    },
-    {
-        "location": "Ikoyi",
-        "program": "Beginner Freestyle Academy (12-session small-group cohort, 4-6 learners/coach)",
-        "tuition_ngn": 300000,
-        "membership_policy": "included",
-        "format": "small_group_cohort",
-    },
-]
-
 _SWIMBUDDZ_FALLBACK_CLUB = {
     "readiness_gate_required": True,
     "readiness_requirements": "25m continuous swim + 30 seconds treading water (verified by short video upload or short in-pool assessment before Club checkout unlocks).",
@@ -84,6 +60,28 @@ _DESTINATION_PATHS = {
     "sessions": "/account/swims",
     "pools": "/pools",
 }
+
+
+_ACADEMY_AREA_ALIASES = {
+    "vi": ("victoria island", "vi"),
+    "victoria island": ("victoria island", "vi"),
+    "mainland": ("mainland", "yaba", "ikeja", "festac", "ago"),
+    "island": ("island", "vi", "ikoyi", "lekki", "oniru"),
+}
+
+
+def _normalize_filter(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", value.lower()))
+
+
+def matches_academy_location(location: str, requested: str | None) -> bool:
+    area = _normalize_filter(requested or "")
+    if not area:
+        return True
+    normalized = f" {_normalize_filter(location)} "
+    return any(
+        f" {alias} " in normalized for alias in _ACADEMY_AREA_ALIASES.get(area, (area,))
+    )
 
 
 class SwimBuddzHttpToolProvider:
@@ -117,79 +115,64 @@ class SwimBuddzHttpToolProvider:
     async def get_live_academy_cohorts(
         self, *, location: Optional[str] = None, level: Optional[str] = None
     ) -> dict[str, Any]:
-        """Fetch live enrollable Academy cohorts + published programs from SwimBuddz API."""
-        cohorts_raw = await self._get_json("/api/v1/academy/cohorts/enrollable")
-        if cohorts_raw is None:
-            cohorts_raw = await self._get_json("/api/v1/academy/cohorts/open")
+        """Project Academy-owned commercial facts for matching public cohorts."""
+        rows = await self._get_json("/api/v1/academy/cohorts/enrollable")
+        if not isinstance(rows, list):
+            return {"source": "unavailable", "cohorts": [], "allowed_prices_ngn": []}
 
-        live_source = isinstance(cohorts_raw, list) and len(cohorts_raw) > 0
         items: list[dict[str, Any]] = []
+        requested_level = _normalize_filter(level or "")
+        for cohort in rows:
+            program = cohort.get("program") or {}
+            location_name = cohort.get("location_name") or ""
+            location_address = cohort.get("location_address") or ""
+            if not matches_academy_location(
+                f"{location_name} {location_address}", location
+            ):
+                continue
+            program_level = program.get("level") or ""
+            normalized_level = _normalize_filter(program_level)
+            if requested_level and not f"{normalized_level} ".startswith(
+                f"{requested_level} "
+            ):
+                continue
 
-        if live_source:
-            for c in cohorts_raw:
-                loc_str = str(
-                    c.get("location_name")
-                    or c.get("location")
-                    or c.get("pool_name")
-                    or ""
-                )
-                if location and location.lower() not in loc_str.lower():
-                    # Keep unfiltered if nothing matches later
-                    pass
-                price_override = c.get("price_override")
-                price_ngn = (
-                    int(price_override)
-                    if isinstance(price_override, (int, float)) and price_override > 0
-                    else None
-                )
-                items.append(
-                    {
-                        "cohort_id": str(c.get("id") or ""),
-                        "name": c.get("name"),
-                        "location": loc_str or "Lagos",
-                        "start_date": c.get("start_date"),
-                        "end_date": c.get("end_date"),
-                        "capacity": c.get("capacity"),
-                        "enrolled_count": c.get("enrolled_count"),
-                        "tuition_ngn": price_ngn,
-                        "status": c.get("status"),
-                        "format": "small_group_cohort",
-                    }
-                )
-        else:
-            items = list(_SWIMBUDDZ_FALLBACK_COHORTS)
-
-        if location:
-            loc_low = location.lower().replace("_", " ")
-            matched = [
-                i
-                for i in items
-                if loc_low in str(i.get("location", "")).lower()
-                or (
-                    loc_low in {"vi", "victoria island"}
-                    and "victoria island" in str(i.get("location", "")).lower()
-                )
-                or (
-                    loc_low in {"mainland", "yaba", "ikeja", "festac", "ago"}
-                    and any(
-                        m in str(i.get("location", "")).lower()
-                        for m in ("mainland", "yaba", "ikeja", "festac", "ago")
-                    )
-                )
-            ]
-            if matched:
-                items = matched
+            policy = cohort.get("effective_membership_policy")
+            bridge_months = cohort.get("post_graduation_club_bridge_months") or 0
+            items.append(
+                {
+                    "cohort_id": cohort.get("id"),
+                    "name": cohort.get("name"),
+                    "location": location_name or None,
+                    "location_address": location_address or None,
+                    "start_date": cohort.get("start_date"),
+                    "end_date": cohort.get("end_date"),
+                    "status": cohort.get("status"),
+                    "is_full": cohort.get("is_full"),
+                    "format": cohort.get("type"),
+                    "level": program_level or None,
+                    "tuition_ngn": cohort.get("effective_tuition_ngn"),
+                    "membership_policy": policy,
+                    "annual_community_membership_included": (
+                        policy == "included" if policy is not None else None
+                    ),
+                    "post_graduation_club_bridge_months": bridge_months,
+                }
+            )
+            if len(items) == 10:
+                break
 
         return {
-            "source": "live_api" if live_source else "canonical_fallback",
-            "group_format_policy": "All standard Academy seasonal intakes are small-group cohorts (4-6 learners per coach), not 1-on-1 private coaching.",
-            "cohorts": items[:10],
+            "source": "live_api",
+            "cohorts": items,
+            "club_bridge_terms": (
+                "Eligibility for paid Club sessions after graduation when configured."
+            ),
             "allowed_prices_ngn": sorted(
                 {
-                    int(i["tuition_ngn"])
+                    i["tuition_ngn"]
                     for i in items
-                    if isinstance(i.get("tuition_ngn"), (int, float))
-                    and i["tuition_ngn"] > 0
+                    if isinstance(i["tuition_ngn"], int) and i["tuition_ngn"] >= 0
                 }
             ),
         }
@@ -260,11 +243,19 @@ class SwimBuddzHttpToolProvider:
 
 
 def get_tool_provider_for_tenant(
-    *, tool_adapter: str, tool_base_url: str, public_web_url: str
+    *, tenant_slug: str, tool_adapter: str, tool_base_url: str, public_web_url: str
 ) -> TenantToolProvider:
     """Factory resolving the tenant's read-only tool connector."""
-    # All v1 tenants default to HTTP adapter; future adapters (e.g. `mcp_sse`, `shopify_http`)
-    # plug cleanly here without modifying the harness loop.
+    if (
+        tenant_slug == "swimbuddz"
+        and tool_adapter == "swimbuddz_http"
+        and tool_base_url.strip().rstrip("/")
+        in {"", "http://localhost:8000", "http://gateway-service:8000"}
+    ):
+        settings = get_settings()
+        tool_base_url = (
+            settings.SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL or settings.GATEWAY_URL
+        )
     return SwimBuddzHttpToolProvider(
         tool_base_url=tool_base_url,
         public_web_url=public_web_url,

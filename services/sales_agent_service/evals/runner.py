@@ -62,6 +62,7 @@ async def run_tenant_eval_suite(
     await db.flush()
 
     tool_provider = get_tool_provider_for_tenant(
+        tenant_slug=tenant.slug,
         tool_adapter=tenant.tool_adapter,
         tool_base_url=tenant.tool_base_url,
         public_web_url=tenant.public_web_url,

@@ -15,6 +15,7 @@ from sqlalchemy.orm import selectinload
 
 from libs.auth.dependencies import get_current_user
 from libs.auth.models import AuthUser
+from libs.common.currency import kobo_to_naira
 from libs.common.datetime_utils import utc_now
 from libs.common.service_client import get_member_by_auth_id, get_members_bulk
 from libs.db.session import get_async_db
@@ -25,7 +26,11 @@ from services.academy_service.models import (
     EnrollmentStatus,
     Program,
 )
-from services.academy_service.routers._shared import _is_mid_entry_open_now
+from services.academy_service.routers._shared import (
+    _is_mid_entry_open_now,
+    _resolve_enrollment_membership_policy,
+    _resolve_enrollment_total_fee,
+)
 from services.academy_service.schemas import CohortResponse
 
 router = APIRouter()
@@ -135,6 +140,14 @@ async def _list_enrollable_cohorts(
         if cohort.status == CohortStatus.OPEN or _is_mid_entry_open_now(cohort, now)
     ]
     await _annotate_enrollment_counts(db, cohorts)
+    for cohort in cohorts:
+        if cohort.program.currency == "NGN":
+            cohort.effective_tuition_ngn = int(
+                kobo_to_naira(_resolve_enrollment_total_fee(cohort.program, cohort))
+            )
+        cohort.effective_membership_policy = _resolve_enrollment_membership_policy(
+            cohort.program, cohort
+        )
     return cohorts
 
 

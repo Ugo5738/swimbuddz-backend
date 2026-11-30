@@ -265,6 +265,10 @@ class CohortResponse(CohortBase):
     # endpoints that don't compute them (e.g. detail lookups).
     enrolled_count: Optional[int] = None
     is_full: Optional[bool] = None
+    effective_tuition_ngn: Optional[int] = None
+    effective_membership_policy: Optional[
+        Literal["open", "active_required", "included"]
+    ] = None
 
     @field_validator(
         "price_override",

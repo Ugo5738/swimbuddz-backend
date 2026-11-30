@@ -40,7 +40,10 @@ from services.sales_agent_service.services.debouncer import (
     is_latest_burst_generation,
     release_conversation_lock,
 )
-from services.sales_agent_service.services.meta_client import send_instagram_dm
+from services.sales_agent_service.services.meta_client import (
+    plain_instagram_text,
+    send_instagram_dm,
+)
 from services.sales_agent_service.services.notifications import (
     emit_n8n_event,
     send_email_draft_alert,
@@ -462,12 +465,15 @@ async def process_conversation_turn(
         )
 
         tool_provider = get_tool_provider_for_tenant(
+            tenant_slug=tenant.slug,
             tool_adapter=tenant.tool_adapter,
             tool_base_url=tenant.tool_base_url,
             public_web_url=tenant.public_web_url,
         )
         active_runner = runner or LiteLLMAgentRunner()
         proposal = await active_runner.run_turn(ctx, tool_provider)
+        if conv.channel_account.platform in {"instagram", "simulator"}:
+            proposal.proposed_text = plain_instagram_text(proposal.proposed_text)
 
         # Merge newly extracted lead facts onto Prospect
         merged_facts = dict(facts)
@@ -703,7 +709,12 @@ async def approve_and_send_draft(
     ).strip()
     if not final_text:
         raise ValueError("Reply text cannot be empty")
-    was_edited = final_text != draft.proposed_text.strip()
+    if conv.channel_account.platform in {"instagram", "simulator"}:
+        final_text = plain_instagram_text(final_text)
+        original_text = plain_instagram_text(draft.proposed_text.strip())
+    else:
+        original_text = draft.proposed_text.strip()
+    was_edited = final_text != original_text
 
     ext_id, err = await _dispatch_outbound_reply(
         tenant=tenant,

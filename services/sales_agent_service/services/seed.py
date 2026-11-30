@@ -82,9 +82,7 @@ async def ensure_default_swimbuddz_tenant(db: AsyncSession) -> SalesTenant:
             name="SwimBuddz",
             is_active=True,
             tool_adapter="swimbuddz_http",
-            tool_base_url=(
-                getattr(settings, "GATEWAY_URL", "") or "http://gateway-service:8000"
-            ),
+            tool_base_url="",
             public_web_url=(
                 getattr(settings, "FRONTEND_URL", "") or "https://swimbuddz.com"
             ),
