@@ -1,14 +1,12 @@
 """Langfuse Cloud (Free Hobby Tier) observability wrapper for `sales_agent_service`.
 
-Uses the `langfuse` SDK already installed in `swimbuddz-backend` together with
-`LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY`.
-Degrades gracefully to a silent no-op when credentials are unset so local/CI runs
-never break.
+The SDK exports OpenTelemetry observations to the configured Langfuse project.
+When credentials are unset, drafts still record their local turn details.
 """
 
 from __future__ import annotations
 
-import uuid
+import re
 from typing import Any, Optional
 
 from libs.common.config import get_settings
@@ -56,7 +54,7 @@ def get_langfuse_client() -> Any:
         _LANGFUSE_CLIENT = Langfuse(
             public_key=settings.LANGFUSE_PUBLIC_KEY.strip(),
             secret_key=settings.LANGFUSE_SECRET_KEY.strip(),
-            host=host,
+            base_url=host,
         )
         logger.info("Langfuse observability initialized (host=%s)", host)
     except Exception as exc:
@@ -89,52 +87,56 @@ def record_turn_trace(
     if client is None:
         return None
 
-    trace_id = f"sa-{uuid.uuid4().hex}"
     try:
-        trace = client.trace(
-            id=trace_id,
-            name="sales_agent.turn",
-            session_id=conversation_id,
-            user_id=prospect_handle or conversation_id,
-            input={"inbound_text": inbound_text},
-            output={
-                "proposed_text": proposed_text,
-                "intent": intent,
-                "confidence": confidence,
-                "policy_flags": policy_flags,
-            },
-            metadata={
-                "tenant": tenant_slug,
-                "skills_used": skills_used,
-                "policy_flags": policy_flags,
-                "latency_ms": latency_ms,
-            },
-            tags=[f"tenant:{tenant_slug}", f"intent:{intent}"]
-            + (
-                [f"flag:{f}" for f in policy_flags[:4]]
-                if policy_flags
-                else ["policy:clean"]
+        from langfuse import propagate_attributes
+
+        tags = [f"tenant:{tenant_slug}", f"intent:{intent}"]
+        tags += [f"flag:{flag}" for flag in policy_flags[:4]] or ["policy:clean"]
+        with (
+            client.start_as_current_observation(
+                name="sales_agent.turn",
+                as_type="span",
+                input={"inbound_text": inbound_text},
+                output={
+                    "proposed_text": proposed_text,
+                    "intent": intent,
+                    "confidence": confidence,
+                    "policy_flags": policy_flags,
+                },
+                metadata={
+                    "tenant": tenant_slug,
+                    "skills_used": skills_used,
+                    "policy_flags": policy_flags,
+                    "latency_ms": latency_ms,
+                },
+            ) as turn,
+            propagate_attributes(
+                trace_name="sales_agent.turn",
+                session_id=conversation_id,
+                user_id=prospect_handle or conversation_id,
+                tags=tags,
             ),
-        )
-        for tool in tools_called:
-            trace.span(
-                name=f"tool:{tool.get('name', 'unknown')}",
-                input=tool.get("arguments"),
-                output=tool.get("result"),
-            )
-        trace.generation(
-            name="sales_agent.llm",
-            model=model_name,
-            input=inbound_text,
-            output=proposed_text,
-            usage={
-                "input": prompt_tokens,
-                "output": completion_tokens,
-                "total": prompt_tokens + completion_tokens,
-            },
-        )
-        client.flush()
-        return trace_id
+        ):
+            for tool in tools_called:
+                turn.start_observation(
+                    as_type="tool",
+                    name=f"tool:{tool.get('name', 'unknown')}",
+                    input=tool.get("arguments"),
+                    output=tool.get("result"),
+                ).end()
+            turn.start_observation(
+                as_type="generation",
+                name="sales_agent.llm",
+                model=model_name,
+                input=inbound_text,
+                output=proposed_text,
+                usage_details={
+                    "input": prompt_tokens,
+                    "output": completion_tokens,
+                    "total": prompt_tokens + completion_tokens,
+                },
+            ).end()
+            return turn.trace_id
     except Exception as exc:
         logger.warning("Langfuse trace emission failed: %s", exc)
         return None
@@ -147,7 +149,7 @@ def record_owner_feedback_score(
     owner_edit_reason: Optional[str] = None,
 ) -> None:
     """Attach owner approval/edit quality score to an existing Langfuse trace."""
-    if not trace_id:
+    if not trace_id or not re.fullmatch(r"[0-9a-f]{32}", trace_id):
         return
     client = get_langfuse_client()
     if client is None:
@@ -161,12 +163,11 @@ def record_owner_feedback_score(
     }
     value = score_map.get(approval_status, 0.5)
     try:
-        client.score(
+        client.create_score(
             trace_id=trace_id,
             name="owner_approval_quality",
             value=value,
             comment=owner_edit_reason or approval_status,
         )
-        client.flush()
     except Exception as exc:
         logger.warning("Langfuse feedback score emission failed: %s", exc)

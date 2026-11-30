@@ -105178,6 +105178,33 @@
               }
             ],
             "title": "Is Full"
+          },
+          "effective_tuition_ngn": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Tuition Ngn"
+          },
+          "effective_membership_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "open",
+                  "active_required",
+                  "included"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Membership Policy"
           }
         },
         "type": "object",

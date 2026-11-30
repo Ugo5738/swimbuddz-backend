@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     # Sales Agent Harness Service (ADR-027 — detachable multi-tenant core)
     SALES_AGENT_DEFAULT_TENANT_ID: str = ""
     SALES_AGENT_DATABASE_URL: str = ""
+    SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL: str = ""
     SALES_AGENT_MODEL: str = "gpt-4o-mini"
     SALES_AGENT_DEBOUNCE_SECONDS: int = 5
     SALES_AGENT_ALERT_EMAILS: list[str] = ["contactugodaniels@gmail.com"]

@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from libs.common.datetime_utils import utc_now
+from services.sales_agent_service.services.tool_provider import matches_academy_location
 
 _NAIRA_REGEX = re.compile(
     r"(?:₦|ngn\s*|naira\s*)([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7})|\b([0-9]{2,3})k\b",
@@ -141,36 +142,45 @@ def evaluate_policy_gate(
     quoted_amounts = extract_naira_amounts(proposed_text)
     if quoted_amounts:
         allowed_from_tools: set[int] = set()
-        for call in tools_called:
-            out = call.get("result") or {}
-            if isinstance(out, dict):
-                for price in out.get("allowed_prices_ngn") or []:
-                    if isinstance(price, (int, float)):
-                        allowed_from_tools.add(int(price))
-                for cohort in out.get("cohorts") or []:
-                    if isinstance(cohort, dict) and isinstance(
-                        cohort.get("tuition_ngn"), (int, float)
-                    ):
-                        allowed_from_tools.add(int(cohort["tuition_ngn"]))
-
-        # Always recognize canonical published SwimBuddz anchors if verified via tool
-        if not allowed_from_tools:
-            flags.append("price_quoted_without_live_tool_lookup")
+        loc = str(prospect_facts.get("location") or "").lower()
+        academy_calls = [
+            call
+            for call in tools_called
+            if call.get("name") == "get_live_academy_cohorts"
+        ]
+        if academy_calls or intent == "academy_sales":
+            for call in academy_calls:
+                result = call.get("result") or {}
+                if result.get("source") != "live_api":
+                    continue
+                for cohort in result.get("cohorts") or []:
+                    location = f"{cohort.get('location') or ''} {cohort.get('location_address') or ''}"
+                    if matches_academy_location(location, loc):
+                        price = cohort.get("tuition_ngn")
+                        if isinstance(price, int) and price >= 0:
+                            allowed_from_tools.add(price)
         else:
-            unverified = quoted_amounts - allowed_from_tools
-            if unverified:
-                flags.append(
-                    f"unverified_price_quoted:{','.join(str(v) for v in sorted(unverified))}"
+            for call in tools_called:
+                result = call.get("result") or {}
+                allowed_from_tools.update(
+                    price
+                    for price in result.get("allowed_prices_ngn") or []
+                    if isinstance(price, int)
                 )
 
-        # Explicit Island vs Mainland tuition guard (ADR-018)
-        loc = str(prospect_facts.get("location") or "").lower()
-        if (
-            any(k in loc for k in ("victoria island", "victoria_island", "vi"))
-            and 165000 in quoted_amounts
-        ):
+        unverified = quoted_amounts - allowed_from_tools
+        if not allowed_from_tools:
+            flags.append("price_quoted_without_live_tool_lookup")
+        if unverified:
+            flags.append(
+                f"unverified_price_quoted:{','.join(str(v) for v in sorted(unverified))}"
+            )
+
+        # Keep location diagnostics for unsupported quotes. Academy may publish different
+        # live prices for different cohorts at the same location.
+        if loc.replace("_", " ") in {"victoria island", "vi"} and 165000 in unverified:
             flags.append("wrong_location_price_mainland_quoted_for_vi")
-        if "ikoyi" in loc and (165000 in quoted_amounts or 240000 in quoted_amounts):
+        if "ikoyi" in loc and ({165000, 240000} & unverified):
             flags.append("wrong_location_price_non_ikoyi_quoted_for_ikoyi")
 
     # 6. Escalation requested by the agent itself

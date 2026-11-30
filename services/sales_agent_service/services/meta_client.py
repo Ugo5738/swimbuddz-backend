@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -17,6 +18,18 @@ from libs.common.logging import get_logger
 from services.sales_agent_service.schemas.webhook import NormalizedInboundEvent
 
 logger = get_logger(__name__)
+
+
+_DM_EMPHASIS = re.compile(
+    r"""(?<![^\s("'\[]) (?P<marker>\*{1,2}|_{1,2}) (?![\s*_])"""
+    r"""(?P<text>[^\r\n]+?) (?<!\s) (?P=marker) (?![\w*_])""",
+    re.VERBOSE,
+)
+
+
+def plain_instagram_text(text: str) -> str:
+    """Remove paired Markdown emphasis while retaining plain text and list bullets."""
+    return _DM_EMPHASIS.sub(r"\g<text>", text)
 
 
 def verify_meta_signature(
@@ -148,7 +161,7 @@ async def send_instagram_dm(
     url = f"https://{host}/{version}/{account_id}/messages"
     payload = {
         "recipient": {"id": recipient_id},
-        "message": {"text": text},
+        "message": {"text": plain_instagram_text(text)},
     }
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.post(

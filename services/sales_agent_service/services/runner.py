@@ -120,7 +120,7 @@ _TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_live_academy_cohorts",
-            "description": "Fetch live Academy cohorts, locations, schedules, and authoritative tuition prices from the tenant backend.",
+            "description": "Fetch matching enrollable Academy cohorts with dates, locations, tuition, membership policy, and any post-graduation Club bridge.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -278,7 +278,12 @@ class LiteLLMAgentRunner:
             f"You are {ctx.tenant_name}'s sales representative responding to an Instagram DM.\n"
             "Follow all active skills below strictly. Always call read-only catalog tools before "
             "quoting prices, cohorts, or Club requirements. Never invent programmes, discounts, "
-            "or confirm payment receipts.\n\n"
+            "or confirm payment receipts. Use plain text in DM replies.\n"
+            "Quote Academy dates, tuition, and benefits only for a matching live cohort. If the tool is "
+            "unavailable or has no match, say the intake is unconfirmed. Use the cohort membership policy "
+            "to determine whether Annual Community Membership is included, required or optional. A configured "
+            "Club bridge starts after graduation and gives access to eligible paid sessions. If a cohort is "
+            "full, offer the waitlist only. Use the returned cohort format and start date.\n\n"
             f"## Known Prospect Facts\n```json\n{facts_json}\n```\n\n"
             f"## Active Skills\n{skills_block}\n\n"
             "## Output Format\n"
@@ -431,14 +436,20 @@ class LiteLLMAgentRunner:
                     "result": link,
                 }
             )
-            first = (cohorts.get("cohorts") or [{}])[0]
+            matching = cohorts.get("cohorts") or []
+            first = (
+                matching[0] if cohorts.get("source") == "live_api" and matching else {}
+            )
             tuition = first.get("tuition_ngn")
-            loc_label = first.get("location") or "Lagos"
-            if loc and tuition:
+            if loc and first.get("name") and isinstance(tuition, int):
                 reply = (
-                    f"Welcome to SwimBuddz! Our {loc_label} Beginner Academy small-group cohort "
-                    f"(4–6 learners per coach) is ₦{int(tuition):,}. Are you starting completely "
-                    f"from scratch or already a bit comfortable in water? You can also browse intakes here: {link['url']}"
+                    f"{first['name']} in {first['location']} has published tuition of ₦{tuition:,}. "
+                    f"You can check the intake and any waitlist here: {link['url']}."
+                )
+            elif loc:
+                reply = (
+                    f"Thanks for reaching out! You can see our published Academy intakes here: {link['url']}. "
+                    "What days usually work for you? Our team can help confirm the next intake in your area."
                 )
             else:
                 reply = (
