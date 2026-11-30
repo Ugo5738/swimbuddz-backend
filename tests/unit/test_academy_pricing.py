@@ -1,9 +1,12 @@
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
+from services.academy_service.models import CohortStatus
+from services.academy_service.routers.cohorts import lists as cohort_lists
 from services.payments_service.services import academy_pricing
 
 
@@ -360,3 +363,36 @@ async def test_frozen_fully_settled_schedule_never_rebills_even_with_stale_payme
         )
     assert exc.value.status_code == 400
     assert "already settled" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_enrollable_cohort_list_projects_checkout_price_and_membership(
+    monkeypatch,
+):
+    program = SimpleNamespace(
+        price_amount=18_000_000, currency="NGN", membership_policy="active_required"
+    )
+    cohort = SimpleNamespace(
+        status=CohortStatus.OPEN,
+        program=program,
+        price_override=None,
+        membership_policy_override=None,
+    )
+    override = SimpleNamespace(
+        status=CohortStatus.OPEN,
+        program=program,
+        price_override=0,
+        membership_policy_override="included",
+    )
+    result = Mock()
+    result.scalars.return_value.all.return_value = [cohort, override]
+    database = AsyncMock()
+    database.execute.return_value = result
+    monkeypatch.setattr(cohort_lists, "_annotate_enrollment_counts", AsyncMock())
+
+    await cohort_lists.list_enrollable_cohorts(db=database)
+
+    assert cohort.effective_tuition_ngn == 180_000
+    assert cohort.effective_membership_policy == "active_required"
+    assert override.effective_tuition_ngn == 0
+    assert override.effective_membership_policy == "included"

@@ -308,6 +308,8 @@ services:
       context: .
       dockerfile: services/sales_agent_service/Dockerfile
     container_name: swimbuddz_sales_agent
+    environment:
+      SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL: ${SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL:-http://gateway:8000}
     env_file:
       - .env.dev
     ports:
@@ -693,6 +695,8 @@ services:
       context: .
       dockerfile: services/sales_agent_service/Dockerfile
     container_name: swimbuddz_sales_agent_worker
+    environment:
+      SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL: ${SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL:-http://gateway:8000}
     env_file:
       - .env.dev
     depends_on:

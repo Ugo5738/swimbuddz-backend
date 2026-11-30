@@ -33,6 +33,7 @@ from services.sales_agent_service.services.harness import (
 )
 from services.sales_agent_service.services.meta_client import (
     parse_meta_webhook_payload,
+    plain_instagram_text,
     verify_meta_signature,
 )
 from services.sales_agent_service.services.notifications import (
@@ -46,6 +47,10 @@ from services.sales_agent_service.services.observability import (
 )
 from services.sales_agent_service.services.policy_gate import evaluate_policy_gate
 from services.sales_agent_service.services.seed import ensure_default_swimbuddz_tenant
+from services.sales_agent_service.services.tool_provider import (
+    SwimBuddzHttpToolProvider,
+    get_tool_provider_for_tenant,
+)
 from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
@@ -261,7 +266,10 @@ def test_policy_gate_blocks_wrong_location_price_and_discounts():
         tools_called=[
             {
                 "name": "get_live_academy_cohorts",
-                "result": {"allowed_prices_ngn": [240000]},
+                "result": {
+                    "source": "live_api",
+                    "cohorts": [{"location": "Victoria Island", "tuition_ngn": 240000}],
+                },
             }
         ],
         autonomy_mode="selective_auto",
@@ -317,7 +325,10 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
         tools_called=[
             {
                 "name": "get_live_academy_cohorts",
-                "result": {"allowed_prices_ngn": [240000]},
+                "result": {
+                    "source": "live_api",
+                    "cohorts": [{"location": "Victoria Island", "tuition_ngn": 240000}],
+                },
             }
         ],
         autonomy_mode="copilot",
@@ -338,7 +349,10 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
         tools_called=[
             {
                 "name": "get_live_academy_cohorts",
-                "result": {"allowed_prices_ngn": [240000]},
+                "result": {
+                    "source": "live_api",
+                    "cohorts": [{"location": "Victoria Island", "tuition_ngn": 240000}],
+                },
             }
         ],
         autonomy_mode="selective_auto",
@@ -360,7 +374,10 @@ def test_policy_gate_copilot_vs_selective_auto_and_24h_window():
         tools_called=[
             {
                 "name": "get_live_academy_cohorts",
-                "result": {"allowed_prices_ngn": [240000]},
+                "result": {
+                    "source": "live_api",
+                    "cohorts": [{"location": "Victoria Island", "tuition_ngn": 240000}],
+                },
             }
         ],
         autonomy_mode="selective_auto",
@@ -392,7 +409,6 @@ async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(
     sa_db: AsyncSession,
 ):
     tenant = await ensure_default_swimbuddz_tenant(sa_db)
-    tenant.tool_base_url = ""  # Use canonical fallback offline
     tenant.email_alerts_enabled = True
     tenant.alert_emails_json = ["owner@swimbuddz.com"]
     tenant.n8n_webhook_url = "https://n8n.swimbuddz.com/webhook/sales-events"
@@ -426,6 +442,25 @@ async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(
         patch(
             "services.sales_agent_service.services.debouncer._get_redis",
             return_value=None,
+        ),
+        patch(
+            "services.sales_agent_service.services.observability.get_langfuse_client",
+            return_value=None,
+        ),
+        patch.object(
+            SwimBuddzHttpToolProvider,
+            "_get_json",
+            new_callable=AsyncMock,
+            return_value=[
+                {
+                    "id": "test-vi",
+                    "name": "VI Beginner Academy",
+                    "location_name": "Victoria Island",
+                    "type": "small_group",
+                    "effective_tuition_ngn": 240000,
+                    "program": {"level": "beginner_1"},
+                }
+            ],
         ),
         patch(
             "services.sales_agent_service.services.harness.send_email_draft_alert",
@@ -471,13 +506,14 @@ async def test_full_copilot_lifecycle_idempotency_echo_takeover_and_evals(
             tenant=tenant,
             draft_id=draft.id,
             operator_email="ugo@swimbuddz.com",
-            edited_text=draft.proposed_text + " Looking forward to welcoming you!",
+            edited_text=draft.proposed_text + " **Looking forward to welcoming you!**",
             owner_edit_reason="Add warmer closing line",
             promote_to_eval=True,
             eval_title="VI beginner inquiry warm close",
         )
         assert approved.approval_status == "edited_and_approved"
         assert approved.outbound_message_id is not None
+        assert approved.final_sent_text.endswith("Looking forward to welcoming you!")
 
         # Verify promoted EvalCase exists
         promoted = await sa_db.scalar(
@@ -603,9 +639,11 @@ async def test_n8n_event_emitter_signs_payload_with_hmac():
 
 
 def test_langfuse_emits_trace_and_owner_feedback_when_configured():
-    fake_trace = MagicMock()
+    fake_trace = MagicMock(trace_id="a" * 32)
     fake_client = MagicMock()
-    fake_client.trace.return_value = fake_trace
+    fake_client.start_as_current_observation.return_value.__enter__.return_value = (
+        fake_trace
+    )
 
     with patch(
         "services.sales_agent_service.services.observability.get_langfuse_client",
@@ -629,17 +667,20 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
             completion_tokens=45,
             latency_ms=420,
         )
-        assert tid is not None and tid.startswith("sa-")
-        fake_client.trace.assert_called_once()
-        fake_trace.span.assert_called_once()
-        fake_trace.generation.assert_called_once()
+        assert tid == "a" * 32
+        fake_client.start_as_current_observation.assert_called_once()
+        assert [
+            call.kwargs["as_type"]
+            for call in fake_trace.start_observation.call_args_list
+        ] == ["tool", "generation"]
+        assert fake_trace.start_observation.return_value.end.call_count == 2
 
         record_owner_feedback_score(
             trace_id=tid,
             approval_status="edited_and_approved",
             owner_edit_reason="Shortened closing",
         )
-        fake_client.score.assert_called_once_with(
+        fake_client.create_score.assert_called_once_with(
             trace_id=tid,
             name="owner_approval_quality",
             value=0.6,
@@ -654,3 +695,121 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
         return_value=s_base,
     ):
         assert resolve_langfuse_host() == "https://us.cloud.langfuse.com"
+
+
+@pytest.mark.asyncio
+async def test_academy_lookup_returns_only_matched_live_offer_details():
+    provider = SwimBuddzHttpToolProvider(tool_base_url="https://tenant.example")
+    rows = [
+        {
+            "id": "yaba",
+            "location_name": "Yaba",
+            "effective_tuition_ngn": 165000,
+            "effective_membership_policy": "included",
+            "post_graduation_club_bridge_months": 1,
+            "is_full": True,
+            "program": {"level": "beginner_1"},
+        },
+        {
+            "id": "ikeja",
+            "location_name": "Ikeja",
+            "effective_tuition_ngn": 200000,
+            "program": {"level": "beginner_1"},
+        },
+        {
+            "id": "yaba-advanced",
+            "location_name": "Yaba",
+            "effective_tuition_ngn": 230000,
+            "program": {"level": "advanced"},
+        },
+    ]
+    with patch.object(provider, "_get_json", return_value=rows) as lookup:
+        result = await provider.get_live_academy_cohorts(
+            location="yaba", level="beginner"
+        )
+        lookup.assert_awaited_once_with("/api/v1/academy/cohorts/enrollable")
+        assert result["source"] == "live_api"
+        assert result["allowed_prices_ngn"] == [165000]
+        (cohort,) = result["cohorts"]
+        assert cohort["cohort_id"] == "yaba"
+        assert cohort["annual_community_membership_included"] is True
+        assert cohort["post_graduation_club_bridge_months"] == 1
+        assert cohort["is_full"] is True
+
+        no_match = await provider.get_live_academy_cohorts(location="ikoyi")
+        assert no_match["source"] == "live_api"
+        assert no_match["cohorts"] == no_match["allowed_prices_ngn"] == []
+
+        lookup.return_value = None
+        outage = await provider.get_live_academy_cohorts(location="yaba")
+        assert outage == {
+            "source": "unavailable",
+            "cohorts": [],
+            "allowed_prices_ngn": [],
+        }
+
+
+def test_legacy_gateway_defaults_apply_only_to_the_builtin_tenant():
+    with patch(
+        "services.sales_agent_service.services.tool_provider.get_settings",
+        return_value=MagicMock(
+            SALES_AGENT_SWIMBUDDZ_TOOL_BASE_URL="http://gateway:8000"
+        ),
+    ):
+        opts = dict(
+            tool_adapter="swimbuddz_http", public_web_url="https://swimbuddz.com"
+        )
+        old_url = "http://localhost:8000"
+        assert (
+            get_tool_provider_for_tenant(
+                tenant_slug="swimbuddz", tool_base_url=old_url, **opts
+            ).tool_base_url
+            == "http://gateway:8000"
+        )
+        assert (
+            get_tool_provider_for_tenant(
+                tenant_slug="other", tool_base_url=old_url, **opts
+            ).tool_base_url
+            == old_url
+        )
+        other_url = "https://academy.example"
+        assert (
+            get_tool_provider_for_tenant(
+                tenant_slug="swimbuddz", tool_base_url=other_url, **opts
+            ).tool_base_url
+            == other_url
+        )
+
+
+def test_instagram_text_removes_emphasis_and_keeps_bullets_and_links():
+    assert (
+        plain_instagram_text(
+            "**Academy** costs *₦165,000*.\n* Waitlist: https://example.com/a*b*c"
+        )
+        == "Academy costs ₦165,000.\n* Waitlist: https://example.com/a*b*c"
+    )
+
+
+def test_policy_rejects_a_fallback_academy_price_even_if_it_matches_the_amount():
+    result = evaluate_policy_gate(
+        proposed_text="Yaba tuition is ₦165,000.",
+        inbound_text="How much?",
+        inbound_media_type=None,
+        intent="pricing_objection",
+        confidence=0.99,
+        prospect_facts={"location": "yaba"},
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {
+                    "source": "canonical_fallback",
+                    "cohorts": [{"location": "Yaba", "tuition_ngn": 165000}],
+                },
+            }
+        ],
+        autonomy_mode="selective_auto",
+        auto_send_intents=["pricing_objection"],
+        auto_send_min_confidence=0.85,
+    )
+    assert "price_quoted_without_live_tool_lookup" in result.flags
+    assert not result.should_auto_send
