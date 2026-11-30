@@ -6,7 +6,7 @@ auto-sent (or to attach prominent warning badges in Draft-and-Approve Copilot UI
 - ADR-003: Blocks payment confirmation language & flags transfer screenshots.
 - ADR-005: Enforces Club Readiness Assessment gate before Club checkout.
 - ADR-007 / ADR-018: Cross-checks quoted Naira amounts against live tool outputs
-  and location rules (Mainland ₦165k vs VI ₦240k vs Ikoyi ₦300k).
+  for cohorts at the prospect’s location.
 - ADR-010: Blocks inventing a 1-month cohort or promising 1-on-1 at group tuition.
 - Meta 24h Window: Flags expired reply windows so operators aren't surprised.
 """
@@ -22,7 +22,7 @@ from libs.common.datetime_utils import utc_now
 from services.sales_agent_service.services.tool_provider import matches_academy_location
 
 _NAIRA_REGEX = re.compile(
-    r"(?:₦|ngn\s*|naira\s*)([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7})|\b([0-9]{2,3})k\b",
+    r"(?:₦|ngn|naira)\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\b|\b([0-9]{2,3})k\b",
     re.IGNORECASE,
 )
 
@@ -49,10 +49,6 @@ _AD_HOC_DISCOUNT_PATTERNS = [
     ),
     re.compile(r"\buse\s+(?:promo|discount)\s+code\b", re.IGNORECASE),
     re.compile(r"\bspecial\s+discount\s+for\s+you\b", re.IGNORECASE),
-    re.compile(
-        r"\bwe\s+can\s+do\s+(?:₦|ngn\s*)?(?:100|110|120|130|140)[,0-9k]*\b",
-        re.IGNORECASE,
-    ),
 ]
 
 _INVENTED_PROGRAM_PATTERNS = [
@@ -75,13 +71,11 @@ _CLUB_DIRECT_PAY_PATTERNS = [
 
 
 def extract_naira_amounts(text: str) -> set[int]:
-    """Parse Naira amounts like `₦165,000`, `NGN 240000`, or `165k` into integer NGN."""
+    """Parse currency-prefixed amounts and common naira shorthand into integer NGN."""
     amounts: set[int] = set()
     for m in _NAIRA_REGEX.finditer(text or ""):
         if m.group(1):
-            val = int(m.group(1).replace(",", ""))
-            if val >= 1000:
-                amounts.add(val)
+            amounts.add(int(m.group(1).replace(",", "")))
         elif m.group(2):
             amounts.add(int(m.group(2)) * 1000)
     return amounts
@@ -142,6 +136,7 @@ def evaluate_policy_gate(
     quoted_amounts = extract_naira_amounts(proposed_text)
     if quoted_amounts:
         allowed_from_tools: set[int] = set()
+        other_location_prices: set[int] = set()
         loc = str(prospect_facts.get("location") or "").lower()
         academy_calls = [
             call
@@ -154,11 +149,14 @@ def evaluate_policy_gate(
                 if result.get("source") != "live_api":
                     continue
                 for cohort in result.get("cohorts") or []:
+                    price = cohort.get("tuition_ngn")
+                    if not isinstance(price, int) or price < 0:
+                        continue
                     location = f"{cohort.get('location') or ''} {cohort.get('location_address') or ''}"
                     if matches_academy_location(location, loc):
-                        price = cohort.get("tuition_ngn")
-                        if isinstance(price, int) and price >= 0:
-                            allowed_from_tools.add(price)
+                        allowed_from_tools.add(price)
+                    else:
+                        other_location_prices.add(price)
         else:
             for call in tools_called:
                 result = call.get("result") or {}
@@ -176,12 +174,8 @@ def evaluate_policy_gate(
                 f"unverified_price_quoted:{','.join(str(v) for v in sorted(unverified))}"
             )
 
-        # Keep location diagnostics for unsupported quotes. Academy may publish different
-        # live prices for different cohorts at the same location.
-        if loc.replace("_", " ") in {"victoria island", "vi"} and 165000 in unverified:
-            flags.append("wrong_location_price_mainland_quoted_for_vi")
-        if "ikoyi" in loc and ({165000, 240000} & unverified):
-            flags.append("wrong_location_price_non_ikoyi_quoted_for_ikoyi")
+        if unverified & other_location_prices:
+            flags.append("wrong_location_price")
 
     # 6. Escalation requested by the agent itself
     if escalation_requested:
