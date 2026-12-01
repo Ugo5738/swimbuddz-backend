@@ -20,6 +20,7 @@ from services.sales_agent_service.models import (
     ChannelAccount,
     DraftReply,
     EvalCase,
+    Prospect,
     SalesAgentBase,
 )
 from services.sales_agent_service.schemas.webhook import NormalizedInboundEvent
@@ -30,8 +31,12 @@ from services.sales_agent_service.services.debouncer import (
 from services.sales_agent_service.services.harness import (
     approve_and_send_draft,
     ingest_normalized_event,
+    resume_conversation_ai,
 )
 from services.sales_agent_service.services.meta_client import (
+    clear_page_token_cache,
+    extract_meta_message_fingerprint,
+    fetch_instagram_user_profile,
     parse_meta_webhook_payload,
     plain_instagram_text,
     verify_meta_signature,
@@ -902,3 +907,229 @@ def test_policy_rejects_a_fallback_academy_price_even_if_it_matches_the_amount()
     )
     assert "price_quoted_without_live_tool_lookup" in result.flags
     assert not result.should_auto_send
+
+
+def test_meta_message_fingerprint_matches_send_api_and_echo_webhook_mids():
+    """Meta Send API encodes `new_ig_dm_item:...` while echo webhooks encode `ig_dm_item:...`."""
+    send_mid = (
+        "bmV3X2lnX2RtX2l0ZAW06MTpJR01lc3NhZA2VJRDoxNzg0MTQ3MzQ5NjY0NjQ3OTozNDAyODIzNjY4"
+        "NDE3MTAzMDEyNDQyNzYyMTY3ODQ4NDg3ODMwNzU6MzMxMzI5NjU1NTY4ODMxNDc3MjE5MzMzNzY4MDA2ODYwODAZD"
+    )
+    echo_mid = (
+        "aWdfZAG1faXRlbToxOklHTWVzc2FnZAUlEOjE3ODQxNDczNDk2NjQ2NDc5OjM0MDI4MjM2Njg0MTcx"
+        "MDMwMTI0NDI3NjIxNjc4NDg0ODc4MzA3NTozMzEzMjk2NTU1Njg4MzE0NzcyMTkzMzM3NjgwMDY4NjA4MAZDZD"
+    )
+    fp_send = extract_meta_message_fingerprint(send_mid)
+    fp_echo = extract_meta_message_fingerprint(echo_mid)
+    assert fp_send is not None
+    assert fp_send == fp_echo
+    assert fp_send.startswith("IGMessageID:17841473496646479:")
+
+
+@pytest.mark.asyncio
+async def test_own_bot_echo_does_not_pause_followup_and_manual_echo_still_pauses(
+    sa_db: AsyncSession,
+):
+    """Own-bot echo with Meta's `ig_dm_item` mid or in-flight text must NOT trigger takeover."""
+    tenant = await ensure_default_swimbuddz_tenant(sa_db)
+    ig_channel = ChannelAccount(
+        tenant_id=tenant.id,
+        platform="instagram",
+        external_account_id="17841473496646479",
+        handle="@swimbuddz",
+        display_name="SwimBuddz Instagram",
+        access_token="sys_user_token",
+        api_host="graph.facebook.com",
+        is_active=True,
+    )
+    sa_db.add(ig_channel)
+    await sa_db.commit()
+
+    send_mid = (
+        "bmV3X2lnX2RtX2l0ZAW06MTpJR01lc3NhZA2VJRDoxNzg0MTQ3MzQ5NjY0NjQ3OTozNDAyODIzNjY4"
+        "NDE3MTAzMDEyNDQyNzYyMTY3ODQ4NDg3ODMwNzU6MzMxMzI5NjU1NTY4ODMxNDc3MjE5MzMzNzY4MDA2ODYwODAZD"
+    )
+    echo_mid = (
+        "aWdfZAG1faXRlbToxOklHTWVzc2FnZAUlEOjE3ODQxNDczNDk2NjQ2NDc5OjM0MDI4MjM2Njg0MTcx"
+        "MDMwMTI0NDI3NjIxNjc4NDg0ODc4MzA3NTozMzEzMjk2NTU1Njg4MzE0NzcyMTkzMzM3NjgwMDY4NjA4MAZDZD"
+    )
+
+    fake_runner = MagicMock()
+    from services.sales_agent_service.services.runner import TurnProposal
+
+    fake_runner.run_turn = AsyncMock(
+        return_value=TurnProposal(
+            proposed_text="Hi Ugo! Beginner cohorts run 12 sessions.",
+            intent="academy_sales",
+            confidence=0.92,
+            reasoning_summary="Answered inquiry.",
+        )
+    )
+
+    with (
+        patch(
+            "services.sales_agent_service.services.harness.fetch_instagram_user_profile",
+            new_callable=AsyncMock,
+            return_value={"name": "Ugo Nwachukwu", "handle": "@ugo_dan.45"},
+        ),
+        patch(
+            "services.sales_agent_service.services.harness.send_instagram_dm",
+            new_callable=AsyncMock,
+            return_value={"message_id": send_mid},
+        ),
+        patch(
+            "services.sales_agent_service.services.harness.send_email_draft_alert",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch(
+            "services.sales_agent_service.services.harness.emit_n8n_event",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+    ):
+        # 1. Inbound DM hydrates prospect name & @handle
+        res1 = await ingest_normalized_event(
+            sa_db,
+            NormalizedInboundEvent(
+                platform="instagram",
+                external_account_id="17841473496646479",
+                external_user_id="4723792261100538",
+                external_thread_id="17841473496646479:4723792261100538",
+                external_message_id="mid_in_1",
+                text="Hi! How much are beginner lessons?",
+                is_echo=False,
+            ),
+            process_immediately_if_no_worker=True,
+            runner=fake_runner,
+        )
+        assert res1["status"] == "processed_inline"
+        prospect = await sa_db.scalar(
+            select(Prospect).where(Prospect.external_user_id == "4723792261100538")
+        )
+        assert prospect is not None
+        assert prospect.display_name == "Ugo Nwachukwu"
+        assert prospect.handle == "@ugo_dan.45"
+
+        # 2. Approve & send -> Meta returns `send_mid` (`new_ig_dm_item:...`)
+        draft = await approve_and_send_draft(
+            sa_db,
+            tenant=tenant,
+            draft_id=uuid.UUID(res1["draft_id"]),
+            operator_email="admin@swimbuddz.com",
+        )
+        assert draft.outbound_message_id == send_mid
+
+        # 3. Meta delivers echo webhook with `echo_mid` (`ig_dm_item:...`) -> MUST be ignored
+        echo_res = await ingest_normalized_event(
+            sa_db,
+            NormalizedInboundEvent(
+                platform="instagram",
+                external_account_id="17841473496646479",
+                external_user_id="4723792261100538",
+                external_thread_id="17841473496646479:4723792261100538",
+                external_message_id=echo_mid,
+                text="Hi Ugo! Beginner cohorts run 12 sessions.",
+                is_echo=True,
+            ),
+        )
+        assert echo_res == {"status": "ignored", "reason": "own_bot_echo"}
+
+        # 4. Prospect's follow-up DM MUST still process (not paused!)
+        followup = await ingest_normalized_event(
+            sa_db,
+            NormalizedInboundEvent(
+                platform="instagram",
+                external_account_id="17841473496646479",
+                external_user_id="4723792261100538",
+                external_thread_id="17841473496646479:4723792261100538",
+                external_message_id="mid_in_2",
+                text="Yes tell me more!",
+                is_echo=False,
+            ),
+            process_immediately_if_no_worker=True,
+            runner=fake_runner,
+        )
+        assert followup["status"] == "processed_inline"
+
+        # 5. A genuine manual owner reply from IG mobile app still triggers takeover
+        manual_echo = await ingest_normalized_event(
+            sa_db,
+            NormalizedInboundEvent(
+                platform="instagram",
+                external_account_id="17841473496646479",
+                external_user_id="4723792261100538",
+                external_thread_id="17841473496646479:4723792261100538",
+                external_message_id="mid_manual_owner_1",
+                text="Hey! This is Ugo directly, let me call you.",
+                is_echo=True,
+            ),
+        )
+        assert manual_echo["status"] == "human_takeover_recorded"
+
+        # 6. Admin resume clears pause and restores conversation status
+        conv_id = uuid.UUID(res1["conversation_id"])
+        resumed = await resume_conversation_ai(
+            sa_db,
+            tenant=tenant,
+            conversation_id=conv_id,
+            reprocess_pending_inbound=False,
+        )
+        assert resumed.status == "open"
+        assert resumed.human_takeover_until is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_instagram_user_profile_resolves_page_token_and_caches():
+    """Profile lookup exchanges System User token via `/me/accounts` for Page token."""
+    clear_page_token_cache()
+    accounts_resp = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "data": [
+                {
+                    "id": "107360787630178",
+                    "access_token": "page_tok_xyz",
+                    "instagram_business_account": {"id": "17841473496646479"},
+                }
+            ]
+        },
+    )
+    profile_resp = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "id": "4723792261100538",
+            "name": "Ugo Nwachukwu",
+            "username": "ugo_dan.45",
+            "profile_pic": "https://cdn.example/pic.jpg",
+        },
+    )
+    with patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        side_effect=[accounts_resp, profile_resp, profile_resp],
+    ) as mock_get:
+        prof1 = await fetch_instagram_user_profile(
+            igsid="4723792261100538",
+            access_token="sys_user_token",
+            account_id="17841473496646479",
+        )
+        assert prof1 == {
+            "name": "Ugo Nwachukwu",
+            "handle": "@ugo_dan.45",
+            "profile_pic": "https://cdn.example/pic.jpg",
+        }
+        # Second call reuses cached Page token (only 1 extra GET instead of 2)
+        prof2 = await fetch_instagram_user_profile(
+            igsid="4723792261100538",
+            access_token="sys_user_token",
+            account_id="17841473496646479",
+        )
+        assert prof2["handle"] == "@ugo_dan.45"
+        assert mock_get.await_count == 3
+        # Verify profile call used the resolved Page Access Token
+        assert (
+            mock_get.await_args_list[1].kwargs["params"]["access_token"]
+            == "page_tok_xyz"
+        )
+    clear_page_token_cache()
