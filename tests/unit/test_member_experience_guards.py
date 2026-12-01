@@ -133,7 +133,8 @@ def test_library_visibility_with_real_query_execution(monkeypatch):
     conn.executescript("""
         CREATE TABLE media_items (id TEXT, vault_id TEXT, soft_deleted_at TEXT, processing_status TEXT, uploaded_by TEXT, review_status TEXT, consent_status TEXT, session_visibility TEXT);
         CREATE TABLE media_vault_grants (id TEXT, vault_id TEXT, member_id TEXT, revoked_at TEXT, starts_at TEXT, expires_at TEXT, role TEXT);
-        CREATE TABLE media_vaults (id TEXT, deleted_at TEXT, owner_member_id TEXT, session_id TEXT, attendee_can_view INTEGER);
+        CREATE TABLE media_vault_standing_grants (id TEXT, member_id TEXT, revoked_at TEXT, starts_at TEXT, expires_at TEXT, role TEXT);
+        CREATE TABLE media_vaults (id TEXT, deleted_at TEXT, owner_member_id TEXT, session_id TEXT, attendee_can_view INTEGER, status TEXT DEFAULT 'open');
         CREATE TABLE media_vault_attendance_denials (id TEXT, vault_id TEXT, member_id TEXT);
     """)
     expected = []
@@ -215,6 +216,44 @@ def test_library_visibility_with_real_query_execution(monkeypatch):
     assert visible(actor) == set(expected)
     assert visible(VaultActor(actor.auth_id, None, False)) == set()
     assert len(visible(VaultActor(actor.auth_id, None, True))) == 13
+
+    # Standing curator sees active operational vaults, never archived or personal vaults.
+    standing_curator = VaultActor(auth_id=uuid4(), member_id=uuid4(), is_admin=False)
+    conn.execute(
+        "INSERT INTO media_vault_standing_grants VALUES (?,?,?,?,?,?)",
+        (
+            uuid4().hex,
+            standing_curator.member_id.hex,
+            None,
+            "2026-01-01",
+            None,
+            "curator",
+        ),
+    )
+    personal_vault_id = uuid4().hex
+    archived_vault_id = uuid4().hex
+    conn.execute(
+        "INSERT INTO media_vaults (id, deleted_at, owner_member_id, status) VALUES (?,?,?,?)",
+        (personal_vault_id, None, other.hex, "open"),
+    )
+    conn.execute(
+        "INSERT INTO media_vaults (id, deleted_at, owner_member_id, status) VALUES (?,?,?,?)",
+        (archived_vault_id, None, None, "archived"),
+    )
+    personal_item_id = uuid4().hex
+    archived_item_id = uuid4().hex
+    conn.execute(
+        "INSERT INTO media_items (id,vault_id,soft_deleted_at,processing_status,uploaded_by) VALUES (?,?,?,?,?)",
+        (personal_item_id, personal_vault_id, None, "ready", other.hex),
+    )
+    conn.execute(
+        "INSERT INTO media_items (id,vault_id,soft_deleted_at,processing_status,uploaded_by) VALUES (?,?,?,?,?)",
+        (archived_item_id, archived_vault_id, None, "ready", other.hex),
+    )
+    standing_visible = visible(standing_curator)
+    assert len(standing_visible) == 13
+    assert personal_item_id not in standing_visible
+    assert archived_item_id not in standing_visible
     conn.close()
 
 

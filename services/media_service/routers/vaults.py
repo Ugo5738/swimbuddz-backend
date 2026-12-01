@@ -1712,7 +1712,19 @@ def _library_access_conditions(
         )
         .exists()
     )
-    standing_grant = (
+    operational_vault = (
+        select(MediaVault.id)
+        .where(
+            MediaVault.id == MediaItem.vault_id,
+            MediaVault.owner_member_id.is_(None),
+            MediaVault.status != "archived",
+            MediaVault.deleted_at.is_(None),
+        )
+        .correlate(MediaItem)
+        .exists()
+    )
+    standing_grant = and_(
+        operational_vault,
         select(MediaVaultStandingGrant.id)
         .where(
             MediaVaultStandingGrant.member_id == actor.member_id,
@@ -1722,14 +1734,6 @@ def _library_access_conditions(
                 MediaVaultStandingGrant.expires_at.is_(None),
                 MediaVaultStandingGrant.expires_at >= now,
             ),
-            select(MediaVault.id)
-            .where(
-                MediaVault.id == MediaItem.vault_id,
-                MediaVault.owner_member_id.is_(None),
-                MediaVault.status != "archived",
-                MediaVault.deleted_at.is_(None),
-            )
-            .exists(),
             or_(
                 MediaVaultStandingGrant.role.in_(["curator", "admin"]),
                 and_(
@@ -1744,7 +1748,8 @@ def _library_access_conditions(
                 ),
             ),
         )
-        .exists()
+        .correlate(MediaItem)
+        .exists(),
     )
     owns_collection = (
         select(MediaVault.id)
