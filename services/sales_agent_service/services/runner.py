@@ -67,21 +67,44 @@ class AgentRunner(Protocol):
 
 
 def infer_candidate_intents(inbound_text: str, facts: dict[str, Any]) -> list[str]:
-    """Fast deterministic intent pre-classifier for progressive skill loading."""
+    """Fast deterministic intent pre-classifier for progressive skill loading.
+
+    Distinguishes normal price/schedule inquiries (`academy_sales` / `club_sales`)
+    from genuine pricing/commitment pushback (`pricing_objection`) so safe price
+    inquiries aren't misclassified as objections.
+    """
     low = (inbound_text or "").lower()
     intents: list[str] = []
     if any(
         k in low
         for k in (
+            "transfer",
+            "transferred",
+            "receipt",
+            "proof of payment",
+            "paid",
+            "refund",
+            "complaint",
+            "corporate",
+        )
+    ):
+        intents.append("escalation_and_safety")
+    if any(
+        k in low
+        for k in (
             "expensive",
+            "too much",
+            "too high",
             "discount",
             "cheap",
+            "cheaper",
+            "afford",
             "1 month",
             "one month",
+            "too long",
             "installment",
-            "price",
-            "cost",
-            "how much",
+            "part payment",
+            "split payment",
         )
     ):
         intents.append("pricing_objection")
@@ -100,18 +123,19 @@ def infer_candidate_intents(inbound_text: str, facts: dict[str, Any]) -> list[st
             "fear",
             "lessons",
             "classes",
+            "next class",
+            "how much",
+            "price",
+            "cost",
+            "tuition",
+            "schedule",
         )
     ):
         intents.append("academy_sales")
-    if any(
-        k in low
-        for k in ("transfer", "receipt", "paid", "refund", "complaint", "corporate")
-    ):
-        intents.append("escalation_and_safety")
     if not facts.get("location") or not facts.get("swim_level"):
         intents.append("qualification")
     if not intents:
-        intents.append("academy_sales")
+        intents.append("qualification")
     return intents
 
 
@@ -389,7 +413,8 @@ class LiteLLMAgentRunner:
             intent = "club_sales"
             conf = 0.88
         elif any(
-            k in low for k in ("discount", "expensive", "110k", "one month", "1 month")
+            k in low
+            for k in ("discount", "expensive", "cheaper", "one month", "1 month")
         ):
             cohorts = await tool_provider.get_live_academy_cohorts(location=loc)
             tools_called.append(
@@ -558,6 +583,56 @@ class LiteLLMAgentRunner:
             0
         ]
         parsed = _parse_structured_reply(final_content, fallback_intent)
+        # If the model responded with plain prose after tool calling instead of JSON,
+        # run one compact JSON classification pass so intent/confidence are model-assessed
+        # rather than falling back to hardcoded 0.72 heuristic guesses.
+        if parsed.get("reasoning") == "plain_text_fallback" and final_content.strip():
+            try:
+                cls_resp = await litellm.acompletion(
+                    model=ctx.model_name,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "Classify this sales DM turn strictly as JSON: "
+                                '{"intent": "<qualification|academy_sales|club_sales|'
+                                'pricing_objection|escalation_and_safety|general_inquiry>", '
+                                '"confidence": 0.0-1.0, "reasoning": "<1 short sentence>"}. '
+                                "Use pricing_objection ONLY when the prospect pushes back on "
+                                "price, asks for a discount, or asks to shorten the cohort; "
+                                "normal 'how much' questions are academy_sales or club_sales."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Prospect message: {user_content}\n"
+                                f"Draft reply: {final_content[:600]}"
+                            ),
+                        },
+                    ],
+                    response_format={"type": "json_object"},
+                    temperature=0.0,
+                    max_tokens=150,
+                )
+                cls_usage = getattr(cls_resp, "usage", None)
+                if cls_usage:
+                    total_prompt += int(getattr(cls_usage, "prompt_tokens", 0) or 0)
+                    total_completion += int(
+                        getattr(cls_usage, "completion_tokens", 0) or 0
+                    )
+                cls_data = json.loads(cls_resp.choices[0].message.content or "{}")
+                if cls_data.get("intent"):
+                    parsed["intent"] = cls_data["intent"]
+                if isinstance(cls_data.get("confidence"), (int, float)):
+                    parsed["confidence"] = max(
+                        0.0, min(1.0, float(cls_data["confidence"]))
+                    )
+                if cls_data.get("reasoning"):
+                    parsed["reasoning"] = str(cls_data["reasoning"])
+            except Exception as exc:
+                logger.info("Structured intent classification pass skipped: %s", exc)
+
         elapsed_ms = int((time.monotonic() - start) * 1000)
 
         return TurnProposal(

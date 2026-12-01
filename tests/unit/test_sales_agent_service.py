@@ -234,6 +234,62 @@ def test_parse_meta_webhook_dm_and_echo():
     assert events[1].external_user_id == "prospect_99"
 
 
+def test_parse_meta_webhook_changes_test_payload_and_string_timestamp():
+    """Meta Dashboard 'Send to server' & newer IG webhooks send `entry[].changes[]`."""
+    payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "0",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "sender": {"id": "12334"},
+                            "recipient": {"id": "23245"},
+                            "timestamp": "1527459824",
+                            "message": {
+                                "mid": "random_mid",
+                                "text": "random_text",
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    events = parse_meta_webhook_payload(payload)
+    assert len(events) == 1
+    assert events[0].external_account_id == "23245"
+    assert events[0].external_user_id == "12334"
+    assert events[0].external_message_id == "random_mid"
+    assert events[0].text == "random_text"
+    assert events[0].timestamp is not None
+
+
+def test_infer_candidate_intents_separates_price_inquiries_from_objections():
+    from services.sales_agent_service.services.runner import infer_candidate_intents
+
+    inquiry = infer_candidate_intents(
+        "I'm a beginner in Yaba. When is the next class and how much does it cost?",
+        {"location": "Yaba", "swim_level": "beginner"},
+    )
+    assert inquiry[0] == "academy_sales"
+    assert "pricing_objection" not in inquiry
+
+    objection = infer_candidate_intents(
+        "₦165k is too expensive abeg, can you give me a discount or 1 month?",
+        {"location": "Yaba", "swim_level": "beginner"},
+    )
+    assert objection[0] == "pricing_objection"
+
+    receipt = infer_candidate_intents(
+        "I just transferred 165k, here is my receipt",
+        {},
+    )
+    assert receipt[0] == "escalation_and_safety"
+
+
 # ── 3. Deterministic Policy Gate Invariants ──────────────────────────────────
 
 
@@ -257,7 +313,7 @@ def test_policy_gate_blocks_payment_receipt_and_confirmation():
 
 def test_policy_gate_blocks_wrong_location_price_and_discounts():
     res = evaluate_policy_gate(
-        proposed_text="For Victoria Island it is ₦165,000 and I can give you a 20% off discount!",
+        proposed_text="For Victoria Island it is ₦187,250 and I can give you a 20% off discount!",
         inbound_text="How much in VI?",
         inbound_media_type=None,
         intent="academy_sales",
@@ -268,7 +324,10 @@ def test_policy_gate_blocks_wrong_location_price_and_discounts():
                 "name": "get_live_academy_cohorts",
                 "result": {
                     "source": "live_api",
-                    "cohorts": [{"location": "Victoria Island", "tuition_ngn": 240000}],
+                    "cohorts": [
+                        {"location": "Victoria Island", "tuition_ngn": 262750},
+                        {"location": "Yaba", "tuition_ngn": 187250},
+                    ],
                 },
             }
         ],
@@ -276,10 +335,39 @@ def test_policy_gate_blocks_wrong_location_price_and_discounts():
         auto_send_intents=["academy_sales"],
         auto_send_min_confidence=0.80,
     )
-    assert "wrong_location_price_mainland_quoted_for_vi" in res.flags
+    assert "wrong_location_price" in res.flags
     assert "forbidden_ad_hoc_discount" in res.flags
     assert any(f.startswith("unverified_price_quoted") for f in res.flags)
     assert res.should_auto_send is False
+
+
+@pytest.mark.parametrize("tuition", [0, 850, 125_000, 165_000, 240_000, 287_500])
+def test_policy_gate_accepts_the_current_cohort_price_at_any_location(tuition):
+    result = evaluate_policy_gate(
+        proposed_text=f"We can do ₦{tuition:,} for this cohort.",
+        inbound_text="How much are VI beginner lessons?",
+        inbound_media_type=None,
+        intent="academy_sales",
+        confidence=0.95,
+        prospect_facts={"location": "victoria_island"},
+        tools_called=[
+            {
+                "name": "get_live_academy_cohorts",
+                "result": {
+                    "source": "live_api",
+                    "cohorts": [
+                        {"location": "Victoria Island", "tuition_ngn": tuition}
+                    ],
+                },
+            }
+        ],
+        autonomy_mode="selective_auto",
+        auto_send_intents=["academy_sales"],
+        auto_send_min_confidence=0.85,
+    )
+
+    assert result.flags == []
+    assert result.should_auto_send
 
 
 def test_policy_gate_blocks_club_readiness_bypass_and_invented_plan():
@@ -686,6 +774,7 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
             value=0.6,
             comment="Shortened closing",
         )
+        assert fake_client.flush.call_count == 2
 
     s_base = MagicMock(
         LANGFUSE_BASE_URL="https://us.cloud.langfuse.com", LANGFUSE_HOST=""
