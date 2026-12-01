@@ -11,7 +11,13 @@ from services.media_service.models import (
     Album,
     AlbumItem,
     MediaItem,
+    MediaItemFeaturedMember,
+    MediaItemMemberShare,
     MediaTag,
+    MediaVaultAttendanceDeny,
+    MediaVaultClip,
+    MediaVaultGrant,
+    MediaVaultStandingGrant,
     SiteAsset,
 )
 from services.media_service.routers._helpers import (
@@ -252,6 +258,30 @@ async def admin_delete_member_media(
 
     tags_by_member = await db.execute(
         delete(MediaTag).where(MediaTag.member_id == member_id)
+    )
+    await db.execute(
+        delete(MediaVaultStandingGrant).where(
+            MediaVaultStandingGrant.member_id == member_id
+        )
+    )
+    await db.execute(
+        delete(MediaVaultGrant).where(MediaVaultGrant.member_id == member_id)
+    )
+    await db.execute(
+        delete(MediaVaultAttendanceDeny).where(
+            MediaVaultAttendanceDeny.member_id == member_id
+        )
+    )
+    await db.execute(
+        delete(MediaItemMemberShare).where(MediaItemMemberShare.member_id == member_id)
+    )
+    await db.execute(
+        delete(MediaItemFeaturedMember).where(
+            MediaItemFeaturedMember.member_id == member_id
+        )
+    )
+    await db.execute(
+        delete(MediaVaultClip).where(MediaVaultClip.member_id == member_id)
     )
 
     deleted_item_tags = 0

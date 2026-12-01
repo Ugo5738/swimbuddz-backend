@@ -127,8 +127,68 @@ class VaultResponse(BaseModel):
     effective_role: Optional[str] = None
     item_count: int = 0
     pending_review_count: int = 0
+    video_count: int = 0
+    photo_count: int = 0
+    shortlisted_count: int = 0
+    approved_count: int = 0
+    social_ready_count: int = 0
+    session_type: Optional[str] = None
+    programme_label: Optional[str] = None
+    location_area: Optional[str] = None
+    cohort_id: Optional[uuid.UUID] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class VaultAssignmentSummaryResponse(BaseModel):
+    has_assignments: bool = False
+    assigned_vault_count: int = 0
+    non_empty_vault_count: int = 0
+    pending_review_count: int = 0
+    is_standing_curator: bool = False
+    highest_role: Optional[str] = None
+
+
+class StandingGrantCreate(BaseModel):
+    """Assign an ongoing or dated standing role across all operational vaults."""
+
+    member_id: uuid.UUID
+    role: Literal["viewer", "contributor", "curator"] = "curator"
+    starts_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    can_download_originals: bool = True
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_standing_grant(self):
+        if self.starts_at and self.expires_at and self.expires_at <= self.starts_at:
+            raise ValueError("expires_at must be after starts_at")
+        if self.role == "curator":
+            self.can_download_originals = True
+        return self
+
+
+class StandingGrantResponse(BaseModel):
+    id: uuid.UUID
+    member_id: uuid.UUID
+    member_name: Optional[str] = None
+    member_email: Optional[str] = None
+    role: str
+    starts_at: datetime
+    expires_at: Optional[datetime] = None
+    can_download_originals: bool
+    notes: Optional[str] = None
+    revoked_at: Optional[datetime] = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CuratorMemberOption(BaseModel):
+    id: uuid.UUID
+    first_name: str
+    last_name: str
+    email: Optional[str] = None
 
 
 class VaultListResponse(BaseModel):
@@ -350,6 +410,7 @@ class MultipartCompleteRequest(BaseModel):
 class VaultMediaResponse(BaseModel):
     id: uuid.UUID
     vault_id: uuid.UUID
+    source_media_id: Optional[uuid.UUID] = None
     source_session_id: Optional[uuid.UUID] = None
     upload_batch_id: Optional[uuid.UUID]
     media_type: str
@@ -365,6 +426,7 @@ class VaultMediaResponse(BaseModel):
     review_notes: Optional[str]
     rejection_reason: Optional[str]
     labels: list[str] = Field(default_factory=list)
+    featured_member_ids: list[uuid.UUID] = Field(default_factory=list)
     session_visibility: str = "selected_members"
     allow_member_clips: bool = False
     allow_member_downloads: bool = False
@@ -439,6 +501,26 @@ class SessionMediaPolicyUpdate(BaseModel):
 class ClipCreate(BaseModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(gt=0)
+    save_to_vault: bool = False
+    title: Optional[str] = Field(default=None, max_length=160)
+    labels: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("labels")
+    @classmethod
+    def normalize_clip_labels(cls, labels: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for value in labels:
+            label = " ".join(value.strip().split())
+            if not label:
+                continue
+            if len(label) > 40:
+                raise ValueError("Each media label must be 40 characters or fewer")
+            key = label.casefold()
+            if key not in seen:
+                normalized.append(label)
+                seen.add(key)
+        return normalized
 
     @model_validator(mode="after")
     def validate_clip(self):
@@ -457,6 +539,8 @@ class ClipResponse(BaseModel):
     start_ms: int
     end_ms: int
     expires_at: datetime
+    save_to_vault: bool = False
+    saved_media_item_id: Optional[uuid.UUID] = None
     download_url: Optional[str] = None
     error_message: Optional[str] = None
 
@@ -468,8 +552,10 @@ class ReviewUpdate(BaseModel):
     review_notes: Optional[str] = Field(default=None, max_length=5000)
     rejection_reason: Optional[str] = Field(default=None, max_length=2000)
     labels: Optional[list[str]] = Field(default=None, max_length=20)
+    add_labels: Optional[list[str]] = Field(default=None, max_length=20)
+    remove_labels: Optional[list[str]] = Field(default=None, max_length=20)
 
-    @field_validator("labels")
+    @field_validator("labels", "add_labels", "remove_labels")
     @classmethod
     def normalize_labels(cls, labels: Optional[list[str]]) -> Optional[list[str]]:
         if labels is None:

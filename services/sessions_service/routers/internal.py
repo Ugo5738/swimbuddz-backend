@@ -186,7 +186,9 @@ class SessionListSummary(BaseModel):
     session_type: str
     starts_at: str
     location_name: Optional[str] = None
+    location_address: Optional[str] = None
     location: Optional[str] = None
+    cohort_id: Optional[str] = None
     club_id: Optional[str] = None
     pod_id: Optional[str] = None
 
@@ -995,7 +997,13 @@ async def get_session_summaries_batch(
             ends_at=session.ends_at.isoformat(),
             status=session.status.value,
             location_name=session.location_name,
+            location_address=getattr(session, "location_address", None),
             location=session.location.value if session.location else None,
+            cohort_id=(
+                str(cohort_id)
+                if (cohort_id := getattr(session, "cohort_id", None))
+                else None
+            ),
             club_id=(
                 str(club_id) if (club_id := getattr(session, "club_id", None)) else None
             ),

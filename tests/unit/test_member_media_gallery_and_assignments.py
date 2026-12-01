@@ -101,6 +101,12 @@ async def test_cannot_assign_and_share_unreviewed_video(monkeypatch):
         session_visibility="selected_members",
     )
     monkeypatch.setattr(
+        vaults,
+        "resolve_actor",
+        AsyncMock(return_value=SimpleNamespace(member_id=uuid.uuid4(), is_admin=True)),
+    )
+    monkeypatch.setattr(vaults, "require_vault_role", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(
         vaults, "get_vault_or_404", AsyncMock(return_value=SimpleNamespace(id=vault_id))
     )
     query_result = SimpleNamespace(all=lambda: [video])
@@ -140,6 +146,12 @@ async def test_approved_image_can_be_shared_in_selected_member_policy(monkeypatc
         thumbnail_object_key="private/thumb.jpg",
         proxy_object_key=None,
     )
+    monkeypatch.setattr(
+        vaults,
+        "resolve_actor",
+        AsyncMock(return_value=SimpleNamespace(member_id=uuid.uuid4(), is_admin=True)),
+    )
+    monkeypatch.setattr(vaults, "require_vault_role", AsyncMock(return_value="admin"))
     monkeypatch.setattr(
         vaults, "get_vault_or_404", AsyncMock(return_value=SimpleNamespace(id=vault_id))
     )

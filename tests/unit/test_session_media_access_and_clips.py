@@ -121,6 +121,16 @@ async def test_admin_cannot_share_unapproved_session_video(monkeypatch):
     )
     monkeypatch.setattr(
         vaults,
+        "resolve_actor",
+        AsyncMock(return_value=SimpleNamespace(member_id=uuid.uuid4(), is_admin=True)),
+    )
+    monkeypatch.setattr(
+        vaults,
+        "require_vault_role",
+        AsyncMock(return_value="admin"),
+    )
+    monkeypatch.setattr(
+        vaults,
         "get_vault_or_404",
         AsyncMock(return_value=SimpleNamespace(id=vault_id, session_id=None)),
     )
@@ -150,6 +160,11 @@ async def test_member_cannot_clip_unshared_recording(monkeypatch):
         vaults,
         "resolve_actor",
         AsyncMock(return_value=SimpleNamespace(member_id=member_id, is_admin=False)),
+    )
+    monkeypatch.setattr(
+        vaults,
+        "effective_vault_role",
+        AsyncMock(return_value="viewer"),
     )
     monkeypatch.setattr(
         vaults,
