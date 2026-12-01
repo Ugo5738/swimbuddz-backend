@@ -134,6 +134,7 @@ class DraftOut(BaseModel):
     alert_sent_at: Optional[datetime] = None
     created_at: datetime
     # Enriched conversation/prospect summary for Inbox queue cards
+    prospect_external_user_id: Optional[str] = None
     prospect_handle: Optional[str] = None
     prospect_name: Optional[str] = None
     prospect_stage: Optional[str] = None

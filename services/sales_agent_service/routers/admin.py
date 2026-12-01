@@ -49,6 +49,7 @@ from services.sales_agent_service.services.harness import (
     approve_and_send_draft,
     ingest_normalized_event,
     reject_draft,
+    resume_conversation_ai,
 )
 from services.sales_agent_service.services.observability import is_langfuse_configured
 from sqlalchemy import select
@@ -81,10 +82,58 @@ async def _enrich_draft(db: AsyncSession, draft: DraftReply) -> DraftOut:
         select(Conversation).where(Conversation.id == draft.conversation_id)
     )
     if conv is not None:
-        out.last_inbound_preview = conv.last_message_preview
+        inbound_preview: Optional[str] = None
+        trigger_ids: list[uuid.UUID] = []
+        for raw_id in draft.trigger_message_ids_json or []:
+            try:
+                trigger_ids.append(uuid.UUID(str(raw_id)))
+            except ValueError:
+                continue
+        if trigger_ids:
+            trigger_msg = await db.scalar(
+                select(Message)
+                .where(Message.id.in_(trigger_ids))
+                .order_by(Message.created_at.desc())
+                .limit(1)
+            )
+            if trigger_msg is not None:
+                inbound_preview = (
+                    trigger_msg.transcript_text
+                    or trigger_msg.text
+                    or (
+                        f"[{trigger_msg.media_type}]"
+                        if trigger_msg.media_type
+                        else None
+                    )
+                )
+        if not inbound_preview:
+            latest_inbound = await db.scalar(
+                select(Message)
+                .where(
+                    Message.conversation_id == conv.id,
+                    Message.direction == "inbound",
+                )
+                .order_by(Message.created_at.desc())
+                .limit(1)
+            )
+            if latest_inbound is not None:
+                inbound_preview = (
+                    latest_inbound.transcript_text
+                    or latest_inbound.text
+                    or (
+                        f"[{latest_inbound.media_type}]"
+                        if latest_inbound.media_type
+                        else None
+                    )
+                )
+
+        out.last_inbound_preview = (
+            inbound_preview[:280] if inbound_preview else conv.last_message_preview
+        )
         out.window_expires_at = conv.window_expires_at
         out.human_takeover_until = conv.human_takeover_until
         if conv.prospect:
+            out.prospect_external_user_id = conv.prospect.external_user_id
             out.prospect_handle = conv.prospect.handle
             out.prospect_name = conv.prospect.display_name
             out.prospect_stage = conv.prospect.stage
@@ -269,6 +318,24 @@ async def get_conversation_detail(
         prospect=ProspectOut.model_validate(conv.prospect),
         messages=[MessageOut.model_validate(m) for m in msgs],
         drafts=[await _enrich_draft(db, d) for d in drafts],
+    )
+
+
+@router.post(
+    "/conversations/{conversation_id}/resume", response_model=ConversationDetailOut
+)
+async def resume_conversation_ai_endpoint(
+    conversation_id: uuid.UUID,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> ConversationDetailOut:
+    _, tenant = ctx
+    try:
+        await resume_conversation_ai(db, tenant=tenant, conversation_id=conversation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return await get_conversation_detail(
+        conversation_id=conversation_id, ctx=ctx, db=db
     )
 
 

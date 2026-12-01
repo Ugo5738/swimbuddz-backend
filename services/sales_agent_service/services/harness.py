@@ -15,7 +15,7 @@ Owns the end-to-end turn lifecycle:
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from libs.common.config import get_settings
@@ -41,6 +41,8 @@ from services.sales_agent_service.services.debouncer import (
     release_conversation_lock,
 )
 from services.sales_agent_service.services.meta_client import (
+    extract_meta_message_fingerprint,
+    fetch_instagram_user_profile,
     plain_instagram_text,
     send_instagram_dm,
 )
@@ -68,6 +70,130 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = get_logger(__name__)
+
+_OWN_ECHO_MATCH_WINDOW_SECONDS = 120
+
+
+def _resolve_channel_access_token(channel: ChannelAccount) -> str:
+    settings = get_settings()
+    return (channel.access_token or "").strip() or (
+        getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or ""
+    ).strip()
+
+
+def _format_prospect_label(prospect: Prospect) -> str:
+    if prospect.display_name and prospect.handle:
+        return f"{prospect.display_name} ({prospect.handle})"
+    return prospect.handle or prospect.display_name or prospect.external_user_id
+
+
+def _normalize_echo_text(text: Optional[str]) -> str:
+    return " ".join((text or "").split())
+
+
+async def _hydrate_prospect_profile_if_missing(
+    channel: ChannelAccount, prospect: Prospect
+) -> bool:
+    """Best-effort Meta Graph profile lookup so IG DMs display real name & @handle."""
+    if channel.platform != "instagram":
+        return False
+    if prospect.handle and prospect.display_name:
+        return False
+    token = _resolve_channel_access_token(channel)
+    if not token:
+        return False
+    profile = await fetch_instagram_user_profile(
+        igsid=prospect.external_user_id,
+        access_token=token,
+        account_id=channel.external_account_id or "",
+        api_host=channel.api_host or "graph.facebook.com",
+    )
+    updated = False
+    if profile.get("handle") and not prospect.handle:
+        prospect.handle = profile["handle"]
+        updated = True
+    if profile.get("name") and not prospect.display_name:
+        prospect.display_name = profile["name"]
+        updated = True
+    return updated
+
+
+async def _is_own_bot_echo(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    external_message_id: str,
+    echo_text: Optional[str],
+    now: datetime,
+) -> bool:
+    """Return True if an `is_echo=True` webhook came from our own harness dispatch.
+
+    Defends against two real-world Meta Instagram API quirks:
+    1. Send API returns a `new_ig_dm_item:1:IGMessageID:...` base64 `mid`, while
+       the echo webhook returns `ig_dm_item:1:IGMessageID:...` for the same DM.
+    2. Meta often fires the echo webhook before `approve_and_send_draft` finishes
+       persisting `outbound_message_id`, so matching recently-dispatched
+       `DraftReply.final_sent_text` catches in-flight sends deterministically.
+    """
+    # 1. Exact `outbound_message_id` match
+    exact = await db.scalar(
+        select(DraftReply.id).where(
+            DraftReply.tenant_id == tenant_id,
+            DraftReply.outbound_message_id == external_message_id,
+        )
+    )
+    if exact is not None:
+        return True
+
+    # 2. Canonical Meta `IGMessageID:...` fingerprint match + recent in-flight text match
+    recent_drafts = list(
+        (
+            await db.scalars(
+                select(DraftReply)
+                .where(
+                    DraftReply.tenant_id == tenant_id,
+                    DraftReply.conversation_id == conversation_id,
+                    DraftReply.approval_status.in_(
+                        ("pending", "approved", "edited_and_approved", "auto_sent")
+                    ),
+                )
+                .order_by(DraftReply.created_at.desc())
+                .limit(20)
+            )
+        ).all()
+    )
+
+    echo_fp = extract_meta_message_fingerprint(external_message_id)
+    if echo_fp:
+        for d in recent_drafts:
+            if d.outbound_message_id and (
+                extract_meta_message_fingerprint(d.outbound_message_id) == echo_fp
+            ):
+                return True
+
+    norm_echo = _normalize_echo_text(echo_text)
+    if norm_echo:
+        for d in recent_drafts:
+            if not d.final_sent_text or d.reviewed_at is None:
+                continue
+            if _normalize_echo_text(d.final_sent_text) != norm_echo:
+                continue
+            reviewed_at = d.reviewed_at
+            compare_now = (
+                now.replace(tzinfo=None)
+                if reviewed_at.tzinfo is None and now.tzinfo is not None
+                else (
+                    now.replace(tzinfo=reviewed_at.tzinfo)
+                    if reviewed_at.tzinfo is not None and now.tzinfo is None
+                    else now
+                )
+            )
+            delta_s = abs((compare_now - reviewed_at).total_seconds())
+            if delta_s <= _OWN_ECHO_MATCH_WINDOW_SECONDS:
+                return True
+
+    return False
 
 
 async def _load_selected_skills(
@@ -210,6 +336,10 @@ async def ingest_normalized_event(
         if event.sender_name and not prospect.display_name:
             prospect.display_name = event.sender_name
 
+    # Hydrate prospect name & @handle from Meta Graph API if missing
+    if not event.is_echo:
+        await _hydrate_prospect_profile_if_missing(channel, prospect)
+
     # Upsert Conversation
     conv = await db.scalar(
         select(Conversation).where(
@@ -234,13 +364,14 @@ async def ingest_normalized_event(
     # Handle Echo (human manually replied in Instagram mobile/desktop app!)
     if event.is_echo:
         # Check if this echo corresponds to an outbound message our own bot just sent
-        sent_by_bot = await db.scalar(
-            select(DraftReply.id).where(
-                DraftReply.tenant_id == tenant.id,
-                DraftReply.outbound_message_id == event.external_message_id,
-            )
-        )
-        if sent_by_bot is not None:
+        if await _is_own_bot_echo(
+            db,
+            tenant_id=tenant.id,
+            conversation_id=conv.id,
+            external_message_id=event.external_message_id,
+            echo_text=event.text,
+            now=now,
+        ):
             return {"status": "ignored", "reason": "own_bot_echo"}
 
         msg = Message(
@@ -343,10 +474,7 @@ async def _dispatch_outbound_reply(
         return f"sim_out_{uuid.uuid4().hex[:12]}", None
 
     if channel.platform == "instagram":
-        settings = get_settings()
-        token = (channel.access_token or "").strip() or (
-            getattr(settings, "SWIMBUDDZ_IG_ACCESS_TOKEN", "") or ""
-        ).strip()
+        token = _resolve_channel_access_token(channel)
         if not token:
             return None, "Instagram access token is not configured for this channel."
         try:
@@ -447,6 +575,7 @@ async def process_conversation_turn(
             history.append({"role": role, "content": content})
 
         prospect = conv.prospect
+        await _hydrate_prospect_profile_if_missing(conv.channel_account, prospect)
         facts = dict(prospect.facts_json or {})
         candidate_intents = infer_candidate_intents(combined_text, facts)
         active_skills = await _load_selected_skills(db, tenant.id, candidate_intents)
@@ -569,6 +698,13 @@ async def process_conversation_turn(
         )
 
         if policy.should_auto_send:
+            # Persist intended outbound text BEFORE hitting Meta so an immediate
+            # echo webhook cannot race ahead and trigger a false human takeover.
+            draft.final_sent_text = proposal.proposed_text
+            draft.reviewed_by = "system:selective_auto"
+            draft.reviewed_at = utc_now()
+            await db.commit()
+
             ext_id, err = await _dispatch_outbound_reply(
                 tenant=tenant,
                 channel=conv.channel_account,
@@ -581,10 +717,7 @@ async def process_conversation_turn(
                 conv.status = "waiting_approval"
             else:
                 draft.approval_status = "auto_sent"
-                draft.final_sent_text = proposal.proposed_text
                 draft.outbound_message_id = ext_id
-                draft.reviewed_by = "system:selective_auto"
-                draft.reviewed_at = utc_now()
                 conv.status = "open"
                 db.add(
                     Message(
@@ -606,9 +739,7 @@ async def process_conversation_turn(
         await db.commit()
 
         # Post-commit side effects: operator alerts & self-hosted n8n event webhook
-        prospect_label = (
-            prospect.handle or prospect.display_name or prospect.external_user_id
-        )
+        prospect_label = _format_prospect_label(prospect)
         review_url = (
             f"{tenant.public_web_url.rstrip('/')}/admin/sales-agent?draft={draft.id}"
         )
@@ -716,16 +847,20 @@ async def approve_and_send_draft(
         original_text = draft.proposed_text.strip()
     was_edited = final_text != original_text
 
+    # Persist outbound intent BEFORE calling Meta Send API so an immediate
+    # `is_echo=True` webhook cannot race ahead of DB commit and pause AI.
+    draft.final_sent_text = final_text
+    draft.reviewed_by = operator_email
+    draft.reviewed_at = utc_now()
+    draft.owner_edit_reason = owner_edit_reason
+    await db.commit()
+
     ext_id, err = await _dispatch_outbound_reply(
         tenant=tenant,
         channel=conv.channel_account,
         prospect=conv.prospect,
         text=final_text,
     )
-    draft.final_sent_text = final_text
-    draft.reviewed_by = operator_email
-    draft.reviewed_at = utc_now()
-    draft.owner_edit_reason = owner_edit_reason
 
     if err:
         draft.approval_status = "send_failed"
@@ -737,6 +872,7 @@ async def approve_and_send_draft(
     draft.outbound_message_id = ext_id
     draft.send_error = None
     conv.status = "open"
+    conv.human_takeover_until = None
     conv.last_message_preview = final_text[:280]
 
     db.add(
@@ -844,3 +980,40 @@ async def reject_draft(
         owner_edit_reason=reason,
     )
     return draft
+
+
+async def resume_conversation_ai(
+    db: AsyncSession,
+    *,
+    tenant: SalesTenant,
+    conversation_id: uuid.UUID,
+    reprocess_pending_inbound: bool = True,
+) -> Conversation:
+    """Clear an active human-takeover pause on a conversation and resume AI drafting."""
+    conv = await db.scalar(
+        select(Conversation).where(
+            Conversation.id == conversation_id, Conversation.tenant_id == tenant.id
+        )
+    )
+    if conv is None:
+        raise ValueError("Conversation not found")
+
+    conv.human_takeover_until = None
+    conv.status = "open"
+    await db.commit()
+
+    if reprocess_pending_inbound:
+        has_unprocessed = await db.scalar(
+            select(Message.id)
+            .where(
+                Message.conversation_id == conv.id,
+                Message.direction == "inbound",
+                Message.is_processed.is_(False),
+            )
+            .limit(1)
+        )
+        if has_unprocessed is not None:
+            await enqueue_debounced_turn(str(conv.id), debounce_seconds=0)
+
+    await db.refresh(conv)
+    return conv

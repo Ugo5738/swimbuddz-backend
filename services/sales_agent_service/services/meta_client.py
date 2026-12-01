@@ -6,9 +6,11 @@ Supports both Unified / Facebook Login (`graph.facebook.com`) and Instagram Logi
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -18,6 +20,70 @@ from libs.common.logging import get_logger
 from services.sales_agent_service.schemas.webhook import NormalizedInboundEvent
 
 logger = get_logger(__name__)
+
+# In-memory TTL cache: (api_host, ig_account_id, token_hash) -> (expires_monotonic, page_access_token)
+_PAGE_TOKEN_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
+_PAGE_TOKEN_TTL_SECONDS = 3600.0
+
+
+def clear_page_token_cache() -> None:
+    """Clear the cached Meta Page Access Tokens (primarily for tests)."""
+    _PAGE_TOKEN_CACHE.clear()
+
+
+def extract_meta_message_fingerprint(mid: Optional[str]) -> Optional[str]:
+    """Decode Meta's Z-escaped base64 `mid` into a canonical message identifier.
+
+    Meta's Instagram Send API returns a `mid` whose decoded payload starts with
+    ``new_ig_dm_item:1:IGMessageID:...``, whereas the echo webhook sent seconds
+    later encodes the exact same Instagram message with prefix
+    ``ig_dm_item:1:IGMessageID:...``. Extracting from ``IGMessageID:`` onward
+    lets own-bot echo detection match both reliably.
+    """
+    raw = (mid or "").strip()
+    if not raw:
+        return None
+    # Facebook's Z-escape encoding inside IG message IDs:
+    # ZA -> Z, ZB -> +, ZC -> /, ZD -> =
+    unescaped: list[str] = []
+    i = 0
+    length = len(raw)
+    while i < length:
+        if raw[i] == "Z" and i + 1 < length:
+            nxt = raw[i + 1]
+            if nxt == "A":
+                unescaped.append("Z")
+                i += 2
+                continue
+            if nxt == "B":
+                unescaped.append("+")
+                i += 2
+                continue
+            if nxt == "C":
+                unescaped.append("/")
+                i += 2
+                continue
+            if nxt == "D":
+                unescaped.append("=")
+                i += 2
+                continue
+        unescaped.append(raw[i])
+        i += 1
+    b64 = "".join(unescaped)
+    pad = (4 - (len(b64) % 4)) % 4
+    try:
+        decoded = base64.b64decode(b64 + ("=" * pad), validate=False).decode(
+            "utf-8", errors="ignore"
+        )
+    except Exception:
+        return None
+    marker = "IGMessageID:"
+    idx = decoded.find(marker)
+    if idx != -1:
+        canonical = decoded[idx:].strip()
+        if len(canonical) > len(marker):
+            return canonical
+    return None
 
 
 _DM_EMPHASIS = re.compile(
@@ -220,3 +286,142 @@ async def send_instagram_dm(
             )
             resp.raise_for_status()
         return resp.json()
+
+
+async def resolve_page_access_token_for_ig_account(
+    *,
+    access_token: str,
+    ig_account_id: str,
+    api_host: str = "graph.facebook.com",
+    api_version: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the Page Access Token linked to an IG Business Account (cached 1h).
+
+    On `graph.facebook.com`, Meta's IGSID user-profile lookup
+    (`GET /{igsid}?fields=name,username,profile_pic`) requires a Page Access
+    Token rather than a System User Token. On `graph.instagram.com`, the
+    Instagram token works directly.
+    """
+    tok = (access_token or "").strip()
+    if not tok:
+        return None
+    host = (api_host or "graph.facebook.com").strip().rstrip("/")
+    if host == "graph.instagram.com":
+        return tok
+
+    settings = get_settings()
+    version = api_version or getattr(settings, "META_GRAPH_API_VERSION", "v21.0")
+    tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
+    cache_key = (host, (ig_account_id or "").strip(), tok_hash)
+    cached = _PAGE_TOKEN_CACHE.get(cache_key)
+    now_mono = time.monotonic()
+    if cached and cached[0] > now_mono:
+        return cached[1]
+
+    url = f"https://{host}/{version}/me/accounts"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(
+                url,
+                params={
+                    "fields": "id,access_token,instagram_business_account{id}",
+                    "access_token": tok,
+                },
+            )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Meta /me/accounts page token lookup failed (%s): %s",
+                    resp.status_code,
+                    resp.text[:240],
+                )
+                return None
+            pages = (resp.json() or {}).get("data") or []
+    except Exception as exc:
+        logger.warning("Meta /me/accounts page token lookup error: %s", exc)
+        return None
+
+    matched_token: Optional[str] = None
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        ig_obj = page.get("instagram_business_account") or {}
+        if ig_account_id and str(ig_obj.get("id") or "") == str(ig_account_id):
+            matched_token = (page.get("access_token") or "").strip() or None
+            break
+    if not matched_token and len(pages) == 1 and isinstance(pages[0], dict):
+        matched_token = (pages[0].get("access_token") or "").strip() or None
+
+    if matched_token:
+        _PAGE_TOKEN_CACHE[cache_key] = (
+            now_mono + _PAGE_TOKEN_TTL_SECONDS,
+            matched_token,
+        )
+    return matched_token
+
+
+async def fetch_instagram_user_profile(
+    *,
+    igsid: str,
+    access_token: str,
+    account_id: str = "",
+    api_host: str = "graph.facebook.com",
+    api_version: Optional[str] = None,
+) -> dict[str, Optional[str]]:
+    """Fetch a prospect's Instagram name and @username via Meta Graph API.
+
+    Best-effort only: returns an empty dict on failure so webhook ingestion
+    and draft generation are never blocked.
+    """
+    uid = (igsid or "").strip()
+    tok = (access_token or "").strip()
+    if not uid or not tok:
+        return {}
+    # Skip non-numeric or synthetic dashboard test IDs (e.g. "12334").
+    if not uid.isdigit() or len(uid) < 8:
+        return {}
+
+    settings = get_settings()
+    version = api_version or getattr(settings, "META_GRAPH_API_VERSION", "v21.0")
+    host = (api_host or "graph.facebook.com").strip().rstrip("/")
+    profile_tok = (
+        await resolve_page_access_token_for_ig_account(
+            access_token=tok,
+            ig_account_id=account_id,
+            api_host=host,
+            api_version=version,
+        )
+        or tok
+    )
+
+    url = f"https://{host}/{version}/{uid}"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(
+                url,
+                params={
+                    "fields": "name,username,profile_pic",
+                    "access_token": profile_tok,
+                },
+            )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Meta IG profile lookup failed for %s (%s): %s",
+                    uid,
+                    resp.status_code,
+                    resp.text[:240],
+                )
+                return {}
+            data = resp.json() or {}
+    except Exception as exc:
+        logger.warning("Meta IG profile lookup error for %s: %s", uid, exc)
+        return {}
+
+    raw_name = (data.get("name") or "").strip() or None
+    raw_username = (data.get("username") or "").strip().lstrip("@")
+    handle = f"@{raw_username}" if raw_username else None
+    profile_pic = (data.get("profile_pic") or "").strip() or None
+    return {
+        "name": raw_name,
+        "handle": handle,
+        "profile_pic": profile_pic,
+    }
