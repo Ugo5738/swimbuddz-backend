@@ -40,6 +40,10 @@ class TurnContext:
     inbound_text: str
     inbound_media_type: Optional[str] = None
     skills: list[ActiveSkillSnippet] = field(default_factory=list)
+    brand_summary: Optional[str] = None
+    currency: str = "NGN"
+    timezone: str = "Africa/Lagos"
+    few_shot_examples: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -246,6 +250,39 @@ def _has_any_llm_key(model_name: str) -> bool:
     return bool((getattr(settings, "OPENAI_API_KEY", "") or "").strip())
 
 
+async def compute_text_embeddings(texts: list[str]) -> list[Optional[list[float]]]:
+    """Compute optional dense vector embeddings via LiteLLM when OpenAI key is configured."""
+    if not texts:
+        return []
+    settings = get_settings()
+    if not (getattr(settings, "OPENAI_API_KEY", "") or "").strip():
+        return [None for _ in texts]
+    try:
+        import litellm
+
+        resp = await litellm.aembedding(
+            model="text-embedding-3-small",
+            input=[t[:6000] for t in texts],
+        )
+        data = getattr(resp, "data", None) or []
+        out: list[Optional[list[float]]] = []
+        for idx in range(len(texts)):
+            if idx < len(data):
+                item = data[idx]
+                vec = (
+                    item.get("embedding")
+                    if isinstance(item, dict)
+                    else getattr(item, "embedding", None)
+                )
+                out.append(list(vec) if vec else None)
+            else:
+                out.append(None)
+        return out
+    except Exception as exc:
+        logger.debug("Optional embedding call skipped: %s", exc)
+        return [None for _ in texts]
+
+
 def _extract_location_hint(text: str, facts: dict[str, Any]) -> Optional[str]:
     low = (text or "").lower()
     for key, label in [
@@ -292,24 +329,72 @@ class LiteLLMAgentRunner:
     def __init__(self, *, max_tool_rounds: int = 4) -> None:
         self.max_tool_rounds = max_tool_rounds
 
-    def _compile_system_prompt(self, ctx: TurnContext) -> str:
+    def _compile_system_prompt(
+        self, ctx: TurnContext, tool_schemas: list[dict[str, Any]]
+    ) -> str:
         skills_block = "\n\n---\n\n".join(
             f"### SKILL: {s.slug} (v{s.version}) — {s.title}\n{s.markdown_body.strip()}"
             for s in ctx.skills
         )
         facts_json = json.dumps(ctx.prospect_facts or {}, indent=2)
+        tool_names = {
+            (t.get("function") or {}).get("name")
+            for t in tool_schemas
+            if isinstance(t, dict)
+        }
+        brand_line = (
+            f"\nBrand context: {ctx.brand_summary.strip()}" if ctx.brand_summary else ""
+        )
+        swimbuddz_guidance = (
+            "When a prospect asks about SwimBuddz programs, curriculum, pools, Club, "
+            "upcoming sessions, or swimwear store products, call the matching live catalog "
+            "tools (`list_academy_programs`, `get_live_academy_cohorts`, `list_pools`, "
+            "`get_club_overview`, `list_upcoming_sessions`, `search_store_products`) and "
+            "`search_knowledge_base` as needed. Quote open cohort intake dates and "
+            "location-specific cohort tuition only for a matching live cohort from "
+            "`get_live_academy_cohorts`; if no open cohort matches, you may share published "
+            "program overview & standard catalog tuition from `list_academy_programs` while "
+            "clearly noting that next cohort intake dates are not yet open for booking. "
+            "Use the cohort membership policy to determine whether Annual Community Membership "
+            "is included, required or optional. A configured Club bridge starts after graduation "
+            "and gives access to eligible paid sessions. If a cohort is full, offer the waitlist only.\n"
+            if "get_live_academy_cohorts" in tool_names
+            else (
+                "Always call `search_knowledge_base` for brand FAQs, offerings, locations, and "
+                "policies, and call any connected live MCP tools before quoting live prices, "
+                "inventory, or availability.\n"
+            )
+        )
+        few_shot_block = ""
+        if ctx.few_shot_examples:
+            ex_lines: list[str] = []
+            for idx, ex in enumerate(ctx.few_shot_examples[:3], start=1):
+                note = (
+                    f" (Owner note: {ex['owner_note']})" if ex.get("owner_note") else ""
+                )
+                ex_lines.append(
+                    f"Example {idx} [{ex.get('intent', 'general')}]{note}:\n"
+                    f"Prospect: {ex.get('prospect_message', '')}\n"
+                    f"Approved Reply: {ex.get('approved_reply', '')}"
+                )
+            few_shot_block = (
+                "\n\n## Owner-Approved Reference Replies (Match This Voice & Precision)\n"
+                + "\n\n".join(ex_lines)
+            )
+        prospect_line = ""
+        if ctx.prospect_name or ctx.prospect_handle:
+            who = " ".join(p for p in (ctx.prospect_name, ctx.prospect_handle) if p)
+            prospect_line = f"\nProspect identity: {who}"
+
         return (
-            f"You are {ctx.tenant_name}'s sales representative responding to an Instagram DM.\n"
-            "Follow all active skills below strictly. Always call read-only catalog tools before "
-            "quoting prices, cohorts, or Club requirements. Never invent programmes, discounts, "
-            "or confirm payment receipts. Use plain text in DM replies.\n"
-            "Quote Academy dates, tuition, and benefits only for a matching live cohort. If the tool is "
-            "unavailable or has no match, say the intake is unconfirmed. Use the cohort membership policy "
-            "to determine whether Annual Community Membership is included, required or optional. A configured "
-            "Club bridge starts after graduation and gives access to eligible paid sessions. If a cohort is "
-            "full, offer the waitlist only. Use the returned cohort format and start date.\n\n"
+            f"You are {ctx.tenant_name}'s sales representative responding to an Instagram DM "
+            f"(currency: {ctx.currency}, timezone: {ctx.timezone}).{brand_line}{prospect_line}\n"
+            "Follow all active skills below strictly. Never invent offers, discounts, "
+            "or confirm payment receipts. Use clean plain text in DM replies (no Markdown asterisks).\n"
+            f"{swimbuddz_guidance}\n"
             f"## Known Prospect Facts\n```json\n{facts_json}\n```\n\n"
-            f"## Active Skills\n{skills_block}\n\n"
+            f"## Active Skills\n{skills_block}"
+            f"{few_shot_block}\n\n"
             "## Output Format\n"
             "After calling any needed tools, respond ONLY with valid JSON matching:\n"
             '{"reply": "<concise DM reply>", "intent": "<qualification|academy_sales|club_sales|pricing_objection|escalation_and_safety|general_inquiry>", '
@@ -320,10 +405,28 @@ class LiteLLMAgentRunner:
         self,
         name: str,
         arguments: dict[str, Any],
-        tool_provider: TenantToolProvider,
+        tool_provider: Any,
         extracted_facts: dict[str, Any],
         escalation_state: dict[str, Any],
     ) -> dict[str, Any]:
+        if name == "update_lead_facts":
+            for k in (
+                "location",
+                "swim_level",
+                "interest",
+                "goal",
+                "objection",
+                "stage",
+            ):
+                if arguments.get(k):
+                    extracted_facts[k] = arguments[k]
+            return {"status": "saved", "facts": extracted_facts}
+        if name == "request_human_escalation":
+            escalation_state["requested"] = True
+            escalation_state["reason"] = str(arguments.get("reason") or "owner_review")
+            return {"status": "escalated", "reason": escalation_state["reason"]}
+        if hasattr(tool_provider, "execute_tool"):
+            return await tool_provider.execute_tool(name, arguments)
         if name == "get_live_academy_cohorts":
             return await tool_provider.get_live_academy_cohorts(
                 location=arguments.get("location"),
@@ -337,15 +440,6 @@ class LiteLLMAgentRunner:
             return await tool_provider.generate_tracked_link(
                 destination=str(arguments.get("destination") or "academy_programs")
             )
-        if name == "update_lead_facts":
-            for k in ("location", "swim_level", "goal", "objection", "stage"):
-                if arguments.get(k):
-                    extracted_facts[k] = arguments[k]
-            return {"status": "saved", "facts": extracted_facts}
-        if name == "request_human_escalation":
-            escalation_state["requested"] = True
-            escalation_state["reason"] = str(arguments.get("reason") or "owner_review")
-            return {"status": "escalated", "reason": escalation_state["reason"]}
         return {"error": f"Unknown tool: {name}"}
 
     async def _run_deterministic_offline_fallback(
@@ -508,7 +602,12 @@ class LiteLLMAgentRunner:
         import litellm
 
         start = time.monotonic()
-        system_prompt = self._compile_system_prompt(ctx)
+        tool_schemas = (
+            tool_provider.openai_tool_schemas()
+            if hasattr(tool_provider, "openai_tool_schemas")
+            else _TOOL_SCHEMAS
+        )
+        system_prompt = self._compile_system_prompt(ctx, tool_schemas)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for turn in ctx.conversation_history[-12:]:
             messages.append(
@@ -533,7 +632,7 @@ class LiteLLMAgentRunner:
             resp = await litellm.acompletion(
                 model=ctx.model_name,
                 messages=messages,
-                tools=_TOOL_SCHEMAS,
+                tools=tool_schemas,
                 tool_choice="auto",
                 temperature=0.3,
                 max_tokens=600,

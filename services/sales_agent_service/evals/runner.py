@@ -24,7 +24,7 @@ from services.sales_agent_service.services.runner import (
     infer_candidate_intents,
 )
 from services.sales_agent_service.services.tool_provider import (
-    get_tool_provider_for_tenant,
+    build_tool_registry_for_tenant,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,12 +61,7 @@ async def run_tenant_eval_suite(
     db.add(eval_run)
     await db.flush()
 
-    tool_provider = get_tool_provider_for_tenant(
-        tenant_slug=tenant.slug,
-        tool_adapter=tenant.tool_adapter,
-        tool_base_url=tenant.tool_base_url,
-        public_web_url=tenant.public_web_url,
-    )
+    tool_provider = await build_tool_registry_for_tenant(db, tenant)
     active_runner = runner or LiteLLMAgentRunner()
 
     results: list[dict[str, Any]] = []
@@ -76,7 +71,9 @@ async def run_tenant_eval_suite(
     for case in cases:
         facts = dict(case.context_facts_json or {})
         candidate_intents = infer_candidate_intents(case.prospect_message, facts)
-        skills = await _load_selected_skills(db, tenant.id, candidate_intents)
+        skills = await _load_selected_skills(
+            db, tenant.id, candidate_intents, inbound_text=case.prospect_message
+        )
         for s in skills:
             skill_snapshot[s.slug] = {"slug": s.slug, "version": s.version}
 
@@ -91,6 +88,9 @@ async def run_tenant_eval_suite(
             inbound_text=case.prospect_message,
             inbound_media_type=facts.get("media_type"),
             skills=skills,
+            brand_summary=tenant.brand_summary,
+            currency=tenant.currency or "NGN",
+            timezone=tenant.timezone or "Africa/Lagos",
         )
         proposal = await active_runner.run_turn(ctx, tool_provider)
         policy = evaluate_policy_gate(
@@ -105,6 +105,8 @@ async def run_tenant_eval_suite(
             auto_send_intents=[],
             auto_send_min_confidence=0.9,
             escalation_requested=proposal.escalation_requested,
+            policy_config=dict(tenant.policy_config_json or {}),
+            currency=tenant.currency or "NGN",
         )
 
         # Fatal deterministic violations fail a test case immediately.
