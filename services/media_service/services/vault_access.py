@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.auth.dependencies import is_admin_or_service
@@ -18,6 +18,7 @@ from libs.common.service_client import get_member_by_auth_id, get_member_attenda
 from services.media_service.models import (
     MediaVault,
     MediaVaultGrant,
+    MediaVaultStandingGrant,
     MediaVaultAttendanceDeny,
 )
 
@@ -80,6 +81,33 @@ async def verified_attendee_role(
     return "contributor" if vault.attendee_can_contribute else "viewer"
 
 
+async def active_standing_vault_role(
+    db: AsyncSession,
+    *,
+    member_id: Optional[uuid.UUID],
+    at: Optional[datetime] = None,
+) -> Optional[str]:
+    """Return the highest active standing role for a member across operational vaults."""
+    if not member_id:
+        return None
+    now = at or utc_now()
+    rows = await db.execute(
+        select(MediaVaultStandingGrant.role).where(
+            MediaVaultStandingGrant.member_id == member_id,
+            MediaVaultStandingGrant.starts_at <= now,
+            or_(
+                MediaVaultStandingGrant.expires_at.is_(None),
+                MediaVaultStandingGrant.expires_at >= now,
+            ),
+            MediaVaultStandingGrant.revoked_at.is_(None),
+        )
+    )
+    roles = list(rows.scalars().all())
+    if not roles:
+        return None
+    return max(roles, key=lambda role: ROLE_RANK.get(role, -1))
+
+
 async def effective_vault_role(
     db: AsyncSession,
     *,
@@ -102,9 +130,20 @@ async def effective_vault_role(
         )
     )
     roles = list(rows.scalars().all())
+    vault = await db.get(MediaVault, vault_id)
+    if (
+        vault
+        and vault.owner_member_id is None
+        and vault.deleted_at is None
+        and vault.status != "archived"
+    ):
+        standing_role = await active_standing_vault_role(
+            db, member_id=actor.member_id, at=now
+        )
+        if standing_role:
+            roles.append(standing_role)
     if roles:
         return max(roles, key=lambda role: ROLE_RANK.get(role, -1))
-    vault = await db.get(MediaVault, vault_id)
     if not vault:
         return None
     return await verified_attendee_role(db, vault=vault, actor=actor)

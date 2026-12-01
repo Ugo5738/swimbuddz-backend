@@ -61,7 +61,30 @@ def vault_fields_from_session(session: dict, *, now: datetime) -> dict:
         "retention_days": 730,
         "consent_notice": DEFAULT_MEDIA_VAULT_CONSENT_NOTICE,
         "shot_checklist": list(DEFAULT_MEDIA_VAULT_CHECKLIST),
-        "settings_json": default_media_coverage_settings(),
+        "settings_json": {
+            **default_media_coverage_settings(),
+            **(
+                {"session_type": str(session["session_type"])}
+                if session.get("session_type")
+                else {}
+            ),
+            **(
+                {"session_location": str(session["location"])}
+                if session.get("location")
+                else {}
+            ),
+            **(
+                {"location_address": str(session["location_address"])}
+                if session.get("location_address")
+                else {}
+            ),
+            **(
+                {"cohort_id": str(session["cohort_id"])}
+                if session.get("cohort_id")
+                else {}
+            ),
+            **({"club_id": str(session["club_id"])} if session.get("club_id") else {}),
+        },
         "default_session_visibility": "session_participants",
         "default_allow_member_clips": True,
         "attendee_can_view": True,

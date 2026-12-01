@@ -196,6 +196,52 @@ class MediaVaultGrant(Base):
     vault = relationship("MediaVault", back_populates="grants")
 
 
+class MediaVaultStandingGrant(Base):
+    """Standing, revocable operational vault grant covering existing and future vaults.
+
+    Applies dynamically to all non-deleted, non-archived operational SwimBuddz
+    vaults (``owner_member_id IS NULL``). Never grants access to member-owned
+    personal self-upload vaults or personal collections.
+    """
+
+    __tablename__ = "media_vault_standing_grants"
+    __table_args__ = (
+        UniqueConstraint(
+            "member_id", "role", name="uq_media_vault_standing_grant_role"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    member_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="curator")
+    starts_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    can_download_originals: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
 class MediaVaultAttendanceDeny(Base):
     """An explicit admin exclusion superseding inferred session attendance."""
 
@@ -304,6 +350,22 @@ class MediaVaultClip(Base):
     start_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     end_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    requested_by_role: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="member", server_default="member"
+    )
+    save_to_vault: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    saved_media_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("media_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    clip_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    clip_labels: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
     object_key: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

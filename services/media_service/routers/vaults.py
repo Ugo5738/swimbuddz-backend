@@ -13,7 +13,19 @@ from typing import Literal, Optional
 
 from arq import create_pool
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import String, and_, case, cast, desc, false, func, or_, select
+from sqlalchemy import (
+    Float,
+    String,
+    and_,
+    asc,
+    case,
+    cast,
+    desc,
+    false,
+    func,
+    or_,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.auth.dependencies import get_current_user, require_admin
@@ -25,7 +37,9 @@ from libs.common.logging import get_logger
 from libs.common.service_client import (
     dispatch_notification,
     get_member_attendance,
+    get_members_bulk,
     get_sessions_by_ids,
+    search_members,
 )
 from libs.db.session import get_async_db
 from services.media_service.models import (
@@ -44,6 +58,7 @@ from services.media_service.models import (
     MediaVault,
     MediaVaultExport,
     MediaVaultGrant,
+    MediaVaultStandingGrant,
     MediaVaultAttendanceDeny,
     MediaVaultClip,
     MediaVaultGuestLink,
@@ -53,6 +68,7 @@ from services.media_service.schemas import (
     BulkReviewRequest,
     BulkVaultGrantCreate,
     BulkVaultGrantResponse,
+    CuratorMemberOption,
     DownloadAuthorizationResponse,
     ExportCreate,
     ExportResponse,
@@ -71,6 +87,8 @@ from services.media_service.schemas import (
     MemberVideoItem,
     MemberVideosResponse,
     SessionMediaPolicyUpdate,
+    StandingGrantCreate,
+    StandingGrantResponse,
     ClipCreate,
     ClipResponse,
     PublishRequest,
@@ -81,6 +99,7 @@ from services.media_service.schemas import (
     TransferCompletionRequest,
     UploadBatchCreate,
     UploadBatchResponse,
+    VaultAssignmentSummaryResponse,
     VaultCreate,
     VaultGrantCreate,
     VaultGrantResponse,
@@ -117,6 +136,7 @@ from services.media_service.services.vault_templates import (
 from services.media_service.services.vault_access import (
     ROLE_RANK,
     VaultActor,
+    active_standing_vault_role,
     effective_vault_role,
     get_vault_or_404,
     require_upload_window,
@@ -200,6 +220,161 @@ def _request_metadata(request: Request) -> tuple[Optional[str], Optional[str]]:
     return ip, request.headers.get("user-agent")
 
 
+_SESSION_LOCATION_AREA_LABELS = {
+    "rowe_park_pool": "Yaba",
+    "sunfit_pool": "Ago",
+    "federal_palace_pool": "Victoria Island",
+    "open_water": "Open Water",
+}
+
+_KNOWN_LOCATION_AREAS = (
+    ("yaba", "Yaba"),
+    ("rowe park", "Yaba"),
+    ("victoria island", "Victoria Island"),
+    ("federal palace", "Victoria Island"),
+    (" vi ", "Victoria Island"),
+    ("ago", "Ago"),
+    ("sunfit", "Ago"),
+    ("festac", "Festac"),
+    ("lekki", "Lekki"),
+    ("ikoyi", "Ikoyi"),
+    ("ikeja", "Ikeja"),
+    ("surulere", "Surulere"),
+    ("open water", "Open Water"),
+)
+
+
+def _programme_label_for(session_type: Optional[str], *, vault: MediaVault) -> str:
+    normalized = (session_type or "").strip().lower()
+    if normalized in {"cohort_class", "academy"}:
+        return "Academy"
+    if normalized == "club":
+        return "Club"
+    if normalized == "community":
+        return "Community"
+    if normalized == "event" or vault.event_id is not None:
+        return "Event"
+    title_low = (vault.title or "").lower()
+    if any(
+        word in title_low
+        for word in ("academy", "cohort", "beginner", "freestyle class", "accelerated")
+    ):
+        return "Academy"
+    if "club" in title_low:
+        return "Club"
+    if "community" in title_low:
+        return "Community"
+    return "Session" if vault.session_id is not None else "Standalone"
+
+
+def _location_area_for(
+    *,
+    location_enum: Optional[str],
+    location_name: Optional[str],
+    location_address: Optional[str] = None,
+    title: Optional[str] = None,
+) -> Optional[str]:
+    enum_key = (location_enum or "").strip().lower()
+    if enum_key in _SESSION_LOCATION_AREA_LABELS:
+        return _SESSION_LOCATION_AREA_LABELS[enum_key]
+    haystack = f" {location_name or ''} {location_address or ''} {title or ''} ".lower()
+    for needle, area in _KNOWN_LOCATION_AREAS:
+        if needle in haystack:
+            return area
+    return (location_name or "").strip() or None
+
+
+async def _load_vault_session_context(
+    vaults: list[MediaVault],
+) -> dict[uuid.UUID, dict[str, Optional[str]]]:
+    """Resolve session_type, programme_label, location_area, and cohort_id in at most one batch call."""
+    missing_session_ids: list[str] = []
+    for vault in vaults:
+        if not vault.session_id:
+            continue
+        cfg = vault.settings_json or {}
+        if not cfg.get("session_type"):
+            missing_session_ids.append(str(vault.session_id))
+    sessions_by_id: dict[str, dict] = {}
+    if missing_session_ids:
+        unique_ids = list(dict.fromkeys(missing_session_ids))
+        for offset in range(0, len(unique_ids), 200):
+            try:
+                rows = await get_sessions_by_ids(
+                    unique_ids[offset : offset + 200], calling_service="media"
+                )
+                for row in rows:
+                    sessions_by_id[str(row["id"])] = row
+            except Exception:
+                logger.warning(
+                    "Could not enrich media vault list with session context",
+                    exc_info=True,
+                )
+                break
+    context: dict[uuid.UUID, dict[str, Optional[str]]] = {}
+    for vault in vaults:
+        cfg = vault.settings_json or {}
+        session_row = (
+            sessions_by_id.get(str(vault.session_id), {}) if vault.session_id else {}
+        )
+        session_type = (
+            cfg.get("session_type")
+            or session_row.get("session_type")
+            or ("event" if vault.event_id else None)
+        )
+        location_enum = cfg.get("session_location") or session_row.get("location")
+        location_name = vault.location_name or session_row.get("location_name")
+        location_address = cfg.get("location_address") or session_row.get(
+            "location_address"
+        )
+        cohort_id = cfg.get("cohort_id") or session_row.get("cohort_id")
+        context[vault.id] = {
+            "session_type": str(session_type) if session_type else None,
+            "programme_label": _programme_label_for(
+                str(session_type) if session_type else None, vault=vault
+            ),
+            "location_area": _location_area_for(
+                location_enum=str(location_enum) if location_enum else None,
+                location_name=str(location_name) if location_name else None,
+                location_address=str(location_address) if location_address else None,
+                title=vault.title,
+            ),
+            "location_name": str(location_name) if location_name else None,
+            "cohort_id": str(cohort_id) if cohort_id else None,
+        }
+    return context
+
+
+def _parse_optional_uuid(raw: Optional[str]) -> Optional[uuid.UUID]:
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except ValueError:
+        return None
+
+
+def _apply_label_mutations(
+    existing: Optional[list[str]],
+    *,
+    replace: Optional[list[str]] = None,
+    add_labels: Optional[list[str]] = None,
+    remove_labels: Optional[list[str]] = None,
+) -> list[str]:
+    """Apply replace, add, and/or remove label mutations case-insensitively."""
+    current = list(replace if replace is not None else (existing or []))
+    if remove_labels:
+        remove_keys = {label.casefold() for label in remove_labels}
+        current = [label for label in current if label.casefold() not in remove_keys]
+    if add_labels:
+        seen = {label.casefold() for label in current}
+        for label in add_labels:
+            if label.casefold() not in seen and len(current) < 20:
+                current.append(label)
+                seen.add(label.casefold())
+    return current[:20]
+
+
 async def _vault_response(
     db: AsyncSession, vault: MediaVault, actor: VaultActor
 ) -> VaultResponse:
@@ -207,22 +382,63 @@ async def _vault_response(
         select(
             func.count(MediaItem.id),
             func.count(case((MediaItem.review_status == "unreviewed", MediaItem.id))),
+            func.count(case((MediaItem.media_type == MediaType.VIDEO, MediaItem.id))),
+            func.count(case((MediaItem.media_type == MediaType.IMAGE, MediaItem.id))),
+            func.count(case((MediaItem.review_status == "shortlisted", MediaItem.id))),
+            func.count(
+                case(
+                    (
+                        MediaItem.review_status.in_(["approved", "published"]),
+                        MediaItem.id,
+                    )
+                )
+            ),
+            func.count(
+                case(
+                    (
+                        and_(
+                            MediaItem.review_status.in_(["approved", "published"]),
+                            MediaItem.consent_status == "cleared",
+                        ),
+                        MediaItem.id,
+                    )
+                )
+            ),
         ).where(
             MediaItem.vault_id == vault.id,
             MediaItem.soft_deleted_at.is_(None),
             MediaItem.processing_status == "ready",
         )
     )
-    item_count, pending_count = counts.one()
+    (
+        item_count,
+        pending_count,
+        video_count,
+        photo_count,
+        shortlisted_count,
+        approved_count,
+        social_ready_count,
+    ) = counts.one()
     role = await effective_vault_role(db, vault_id=vault.id, actor=actor)
     if vault.owner_member_id == actor.member_id:
         role = role or "contributor"
+    ctx = (await _load_vault_session_context([vault])).get(vault.id, {})
     response = VaultResponse.model_validate(vault)
     return response.model_copy(
         update={
             "effective_role": role,
+            "location_name": vault.location_name or ctx.get("location_name"),
             "item_count": int(item_count or 0),
             "pending_review_count": int(pending_count or 0),
+            "video_count": int(video_count or 0),
+            "photo_count": int(photo_count or 0),
+            "shortlisted_count": int(shortlisted_count or 0),
+            "approved_count": int(approved_count or 0),
+            "social_ready_count": int(social_ready_count or 0),
+            "session_type": ctx.get("session_type"),
+            "programme_label": ctx.get("programme_label"),
+            "location_area": ctx.get("location_area"),
+            "cohort_id": _parse_optional_uuid(ctx.get("cohort_id")),
         }
     )
 
@@ -230,7 +446,7 @@ async def _vault_response(
 async def _vault_list_responses(
     db: AsyncSession, vaults: list[MediaVault], actor: VaultActor
 ) -> list[VaultResponse]:
-    """Fetch list counters and effective roles in batches, not two queries per vault."""
+    """Fetch list counters, session context, and effective roles in batches."""
     if not vaults:
         return []
     ids = [vault.id for vault in vaults]
@@ -239,6 +455,28 @@ async def _vault_list_responses(
             MediaItem.vault_id,
             func.count(MediaItem.id),
             func.count(case((MediaItem.review_status == "unreviewed", MediaItem.id))),
+            func.count(case((MediaItem.media_type == MediaType.VIDEO, MediaItem.id))),
+            func.count(case((MediaItem.media_type == MediaType.IMAGE, MediaItem.id))),
+            func.count(case((MediaItem.review_status == "shortlisted", MediaItem.id))),
+            func.count(
+                case(
+                    (
+                        MediaItem.review_status.in_(["approved", "published"]),
+                        MediaItem.id,
+                    )
+                )
+            ),
+            func.count(
+                case(
+                    (
+                        and_(
+                            MediaItem.review_status.in_(["approved", "published"]),
+                            MediaItem.consent_status == "cleared",
+                        ),
+                        MediaItem.id,
+                    )
+                )
+            ),
         )
         .where(
             MediaItem.vault_id.in_(ids),
@@ -247,8 +485,20 @@ async def _vault_list_responses(
         )
         .group_by(MediaItem.vault_id)
     )
-    counts = {vault_id: (int(total), int(pending)) for vault_id, total, pending in rows}
+    counts = {
+        vault_id: (
+            int(total or 0),
+            int(pending or 0),
+            int(videos or 0),
+            int(photos or 0),
+            int(shortlisted or 0),
+            int(approved or 0),
+            int(social_ready or 0),
+        )
+        for vault_id, total, pending, videos, photos, shortlisted, approved, social_ready in rows
+    }
     roles: dict[uuid.UUID, str] = {}
+    standing_role: Optional[str] = None
     if not actor.is_admin and actor.member_id:
         now = utc_now()
         rows = await db.execute(
@@ -261,21 +511,61 @@ async def _vault_list_responses(
             )
         )
         for vault_id, role in rows:
-            if ROLE_RANK.get(role, 0) > ROLE_RANK.get(roles.get(vault_id), 0):
+            if ROLE_RANK.get(role, 0) > ROLE_RANK.get(roles.get(vault_id), -1):
                 roles[vault_id] = role
-    return [
-        VaultResponse.model_validate(vault).model_copy(
-            update={
-                "effective_role": "admin" if actor.is_admin else roles.get(vault.id),
-                "item_count": counts.get(vault.id, (0, 0))[0],
-                "pending_review_count": counts.get(vault.id, (0, 0))[1],
-            }
+        standing_role = await active_standing_vault_role(
+            db, member_id=actor.member_id, at=now
         )
-        for vault in vaults
-    ]
+    session_context = await _load_vault_session_context(vaults)
+    results: list[VaultResponse] = []
+    for vault in vaults:
+        if actor.is_admin:
+            resolved_role: Optional[str] = "admin"
+        else:
+            resolved_role = roles.get(vault.id)
+            if (
+                standing_role
+                and vault.owner_member_id is None
+                and vault.status != "archived"
+                and ROLE_RANK.get(standing_role, -1)
+                > ROLE_RANK.get(resolved_role or "", -1)
+            ):
+                resolved_role = standing_role
+        (
+            total_c,
+            pending_c,
+            video_c,
+            photo_c,
+            shortlisted_c,
+            approved_c,
+            social_ready_c,
+        ) = counts.get(vault.id, (0, 0, 0, 0, 0, 0, 0))
+        ctx = session_context.get(vault.id, {})
+        results.append(
+            VaultResponse.model_validate(vault).model_copy(
+                update={
+                    "effective_role": resolved_role,
+                    "location_name": vault.location_name or ctx.get("location_name"),
+                    "item_count": total_c,
+                    "pending_review_count": pending_c,
+                    "video_count": video_c,
+                    "photo_count": photo_c,
+                    "shortlisted_count": shortlisted_c,
+                    "approved_count": approved_c,
+                    "social_ready_count": social_ready_c,
+                    "session_type": ctx.get("session_type"),
+                    "programme_label": ctx.get("programme_label"),
+                    "location_area": ctx.get("location_area"),
+                    "cohort_id": _parse_optional_uuid(ctx.get("cohort_id")),
+                }
+            )
+        )
+    return results
 
 
-async def _media_response(item: MediaItem) -> VaultMediaResponse:
+async def _media_response(
+    item: MediaItem, *, featured_member_ids: Optional[list[uuid.UUID]] = None
+) -> VaultMediaResponse:
     """Attach short-lived URLs only for small, explicitly-built derivatives."""
     response = VaultMediaResponse.model_validate(item)
     ttl = settings.MEDIA_VAULT_SIGNED_URL_TTL_SECONDS
@@ -312,11 +602,13 @@ async def _media_response(item: MediaItem) -> VaultMediaResponse:
         )
     return response.model_copy(
         update={
+            "source_media_id": item.source_media_id,
             "preview_url": preview_url,
             "thumbnail_url": thumbnail_url,
             "preview_status": preview_status,
             "duration_seconds": metadata.get("duration_seconds"),
             "labels": list(item.vault_labels or []),
+            "featured_member_ids": list(featured_member_ids or []),
             "session_visibility": item.session_visibility,
             "allow_member_clips": bool(item.allow_member_clips),
             "allow_member_downloads": bool(item.allow_member_downloads),
@@ -768,29 +1060,53 @@ async def _complete_upload(
         item.metadata_info = metadata
         await db.commit()
     if batch.status == "complete":
-        curator_ids = list(
+        now = utc_now()
+        curator_ids = set(
             (
                 await db.execute(
                     select(MediaVaultGrant.member_id).where(
                         MediaVaultGrant.vault_id == vault.id,
                         MediaVaultGrant.role.in_(["curator", "admin"]),
                         MediaVaultGrant.revoked_at.is_(None),
-                        MediaVaultGrant.expires_at >= utc_now(),
+                        MediaVaultGrant.starts_at <= now,
+                        MediaVaultGrant.expires_at >= now,
                     )
                 )
             )
             .scalars()
             .all()
         )
-        await dispatch_notification(
-            type="media_vault_batch_ready",
-            category="media",
-            member_ids=[str(member_id) for member_id in curator_ids],
-            title=f"New media is ready in {vault.title}",
-            body=f"{batch.completed_files} full-quality files are ready to review.",
-            action_url=f"/account/media-vault/{vault.id}",
-            calling_service="media",
-        )
+        if vault.owner_member_id is None and vault.status != "archived":
+            standing_ids = (
+                (
+                    await db.execute(
+                        select(MediaVaultStandingGrant.member_id).where(
+                            MediaVaultStandingGrant.role.in_(["curator", "admin"]),
+                            MediaVaultStandingGrant.revoked_at.is_(None),
+                            MediaVaultStandingGrant.starts_at <= now,
+                            or_(
+                                MediaVaultStandingGrant.expires_at.is_(None),
+                                MediaVaultStandingGrant.expires_at >= now,
+                            ),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            curator_ids.update(standing_ids)
+        if curator_ids:
+            await dispatch_notification(
+                type="media_vault_batch_ready",
+                category="media",
+                member_ids=[
+                    str(member_id) for member_id in sorted(curator_ids, key=str)
+                ],
+                title=f"New media is ready in {vault.title}",
+                body=f"{batch.completed_files} full-quality files are ready to review.",
+                action_url=f"/account/media-vault/{vault.id}",
+                calling_service="media",
+            )
     return await _media_response(item)
 
 
@@ -955,6 +1271,301 @@ async def abort_guest_upload(
     await _abort_upload(db, item=item)
 
 
+@router.get("/my-assignments/summary", response_model=VaultAssignmentSummaryResponse)
+async def get_my_vault_assignment_summary(
+    current_user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Lightweight summary of a member's active contributor/curator/admin vault assignments.
+
+    Avoids cross-service attendance calls so MemberLayout and Dashboard can
+    conditionally surface Media Curator navigation with minimal latency.
+    """
+    actor = await resolve_actor(current_user)
+    if actor.is_admin:
+        counts = await db.execute(
+            select(
+                func.count(MediaVault.id),
+                func.count(
+                    case(
+                        (
+                            select(MediaItem.id)
+                            .where(
+                                MediaItem.vault_id == MediaVault.id,
+                                MediaItem.soft_deleted_at.is_(None),
+                                MediaItem.processing_status == "ready",
+                            )
+                            .exists(),
+                            MediaVault.id,
+                        )
+                    )
+                ),
+            ).where(
+                MediaVault.deleted_at.is_(None),
+                MediaVault.owner_member_id.is_(None),
+                MediaVault.status != "archived",
+            )
+        )
+        total_v, non_empty_v = counts.one()
+        pending_items = await db.scalar(
+            select(func.count(MediaItem.id))
+            .join(MediaVault, MediaVault.id == MediaItem.vault_id)
+            .where(
+                MediaVault.deleted_at.is_(None),
+                MediaVault.owner_member_id.is_(None),
+                MediaVault.status != "archived",
+                MediaItem.soft_deleted_at.is_(None),
+                MediaItem.processing_status == "ready",
+                MediaItem.review_status == "unreviewed",
+            )
+        )
+        return VaultAssignmentSummaryResponse(
+            has_assignments=bool(total_v),
+            assigned_vault_count=int(total_v or 0),
+            non_empty_vault_count=int(non_empty_v or 0),
+            pending_review_count=int(pending_items or 0),
+            is_standing_curator=False,
+            highest_role="admin",
+        )
+    if not actor.member_id:
+        return VaultAssignmentSummaryResponse()
+    now = utc_now()
+    standing_role = await active_standing_vault_role(
+        db, member_id=actor.member_id, at=now
+    )
+    is_standing_privileged = standing_role in {"contributor", "curator", "admin"}
+    direct_rows = (
+        await db.execute(
+            select(MediaVaultGrant.vault_id, MediaVaultGrant.role)
+            .join(MediaVault, MediaVault.id == MediaVaultGrant.vault_id)
+            .where(
+                MediaVault.deleted_at.is_(None),
+                MediaVaultGrant.member_id == actor.member_id,
+                MediaVaultGrant.role.in_(["contributor", "curator", "admin"]),
+                MediaVaultGrant.revoked_at.is_(None),
+                MediaVaultGrant.starts_at <= now,
+                MediaVaultGrant.expires_at >= now,
+            )
+        )
+    ).all()
+    direct_ids = {vault_id for vault_id, _ in direct_rows}
+    roles_seen = [role for _, role in direct_rows]
+    if is_standing_privileged and standing_role:
+        roles_seen.append(standing_role)
+    if not direct_ids and not is_standing_privileged:
+        return VaultAssignmentSummaryResponse()
+    vault_filter = (
+        or_(
+            MediaVault.id.in_(direct_ids),
+            and_(
+                MediaVault.owner_member_id.is_(None),
+                MediaVault.status != "archived",
+            ),
+        )
+        if is_standing_privileged
+        else MediaVault.id.in_(direct_ids)
+    )
+    assigned_vault_ids = list(
+        (
+            await db.scalars(
+                select(MediaVault.id).where(
+                    MediaVault.deleted_at.is_(None),
+                    vault_filter,
+                )
+            )
+        ).all()
+    )
+    if not assigned_vault_ids:
+        return VaultAssignmentSummaryResponse(
+            has_assignments=is_standing_privileged,
+            is_standing_curator=standing_role in {"curator", "admin"},
+            highest_role=standing_role,
+        )
+    stats = (
+        await db.execute(
+            select(
+                func.count(func.distinct(MediaItem.vault_id)),
+                func.count(
+                    case((MediaItem.review_status == "unreviewed", MediaItem.id))
+                ),
+            ).where(
+                MediaItem.vault_id.in_(assigned_vault_ids),
+                MediaItem.soft_deleted_at.is_(None),
+                MediaItem.processing_status == "ready",
+            )
+        )
+    ).one()
+    highest_role = (
+        max(roles_seen, key=lambda r: ROLE_RANK.get(r, -1)) if roles_seen else None
+    )
+    return VaultAssignmentSummaryResponse(
+        has_assignments=True,
+        assigned_vault_count=len(assigned_vault_ids),
+        non_empty_vault_count=int(stats[0] or 0),
+        pending_review_count=int(stats[1] or 0),
+        is_standing_curator=standing_role in {"curator", "admin"},
+        highest_role=highest_role,
+    )
+
+
+@router.get("/standing-grants", response_model=list[StandingGrantResponse])
+async def list_standing_grants(
+    include_revoked: bool = False,
+    current_user: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """List standing operational media vault curators/collaborators (Admin only)."""
+    query = select(MediaVaultStandingGrant)
+    if not include_revoked:
+        query = query.where(MediaVaultStandingGrant.revoked_at.is_(None))
+    rows = list(
+        (
+            await db.scalars(query.order_by(desc(MediaVaultStandingGrant.created_at)))
+        ).all()
+    )
+    members_by_id: dict[str, dict] = {}
+    if rows:
+        try:
+            members = await get_members_bulk(
+                list({str(row.member_id) for row in rows}), calling_service="media"
+            )
+            members_by_id = {str(m["id"]): m for m in members}
+        except Exception:
+            logger.warning(
+                "Could not enrich standing vault grants with member details",
+                exc_info=True,
+            )
+    results: list[StandingGrantResponse] = []
+    for row in rows:
+        member = members_by_id.get(str(row.member_id), {})
+        full_name = (
+            f"{member.get('first_name', '')} {member.get('last_name', '')}".strip()
+            or None
+        )
+        results.append(
+            StandingGrantResponse.model_validate(row).model_copy(
+                update={
+                    "member_name": full_name,
+                    "member_email": member.get("email"),
+                }
+            )
+        )
+    return results
+
+
+@router.post("/standing-grants", response_model=StandingGrantResponse, status_code=201)
+async def create_standing_grant(
+    payload: StandingGrantCreate,
+    current_user: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Assign a member a standing role across all existing and future operational vaults."""
+    actor = await resolve_actor(current_user)
+    now = utc_now()
+    starts_at = payload.starts_at or now
+    grant = await db.scalar(
+        select(MediaVaultStandingGrant).where(
+            MediaVaultStandingGrant.member_id == payload.member_id,
+            MediaVaultStandingGrant.role == payload.role,
+        )
+    )
+    if grant is None:
+        grant = MediaVaultStandingGrant(
+            member_id=payload.member_id,
+            role=payload.role,
+            starts_at=starts_at,
+            expires_at=payload.expires_at,
+            can_download_originals=payload.can_download_originals,
+            notes=payload.notes,
+            created_by=actor.auth_id,
+        )
+        db.add(grant)
+    else:
+        grant.starts_at = starts_at
+        grant.expires_at = payload.expires_at
+        grant.can_download_originals = payload.can_download_originals
+        grant.notes = payload.notes
+        grant.revoked_at = None
+        grant.created_by = actor.auth_id
+    await write_audit(
+        db,
+        action="media.vault.standing_grant.create",
+        actor=current_user,
+        entity_type="media_vault_standing_grant",
+        entity_id=payload.member_id,
+        new_value={
+            "member_id": str(payload.member_id),
+            "role": payload.role,
+            "starts_at": starts_at.isoformat(),
+            "expires_at": payload.expires_at.isoformat()
+            if payload.expires_at
+            else None,
+            "notes": payload.notes,
+        },
+    )
+    await db.commit()
+    await db.refresh(grant)
+    try:
+        await dispatch_notification(
+            type="media_vault_access_granted",
+            category="media",
+            member_ids=[str(payload.member_id)],
+            title="You are now a SwimBuddz Media Curator",
+            body=(
+                "You have standing access to all existing and upcoming SwimBuddz session vaults "
+                "to sort, tag, clip, and prepare media for social and members."
+                if payload.role == "curator"
+                else f"You have been granted standing {payload.role} access to SwimBuddz media vaults."
+            ),
+            action_url="/account/media-vault?view=assignments",
+            icon="camera",
+            calling_service="media",
+        )
+    except Exception:
+        logger.warning(
+            "Could not dispatch standing curator notification", exc_info=True
+        )
+    member_name = None
+    member_email = None
+    try:
+        members = await get_members_bulk(
+            [str(payload.member_id)], calling_service="media"
+        )
+        if members:
+            member_name = (
+                f"{members[0].get('first_name', '')} {members[0].get('last_name', '')}".strip()
+                or None
+            )
+            member_email = members[0].get("email")
+    except Exception:
+        pass
+    return StandingGrantResponse.model_validate(grant).model_copy(
+        update={"member_name": member_name, "member_email": member_email}
+    )
+
+
+@router.delete("/standing-grants/{grant_id}", status_code=204)
+async def revoke_standing_grant(
+    grant_id: uuid.UUID,
+    current_user: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Revoke a standing media vault grant immediately across all operational vaults."""
+    grant = await db.get(MediaVaultStandingGrant, grant_id)
+    if not grant:
+        raise HTTPException(status_code=404, detail="Standing grant not found")
+    grant.revoked_at = utc_now()
+    await write_audit(
+        db,
+        action="media.vault.standing_grant.revoke",
+        actor=current_user,
+        entity_type="media_vault_standing_grant",
+        entity_id=grant.id,
+        new_value={"member_id": str(grant.member_id), "role": grant.role},
+    )
+    await db.commit()
+
+
 @router.get("", response_model=VaultListResponse)
 async def list_vaults(
     capture_from: Optional[datetime] = None,
@@ -965,6 +1576,7 @@ async def list_vaults(
 ):
     actor = await resolve_actor(current_user)
     query = select(MediaVault).where(MediaVault.deleted_at.is_(None))
+    attended_ids: list[uuid.UUID] = []
     if not actor.is_admin:
         if not actor.member_id:
             return VaultListResponse(items=[], total=0)
@@ -984,23 +1596,33 @@ async def list_vaults(
         denied_ids = select(MediaVaultAttendanceDeny.vault_id).where(
             MediaVaultAttendanceDeny.member_id == actor.member_id
         )
-        query = query.outerjoin(MediaVaultGrant).where(
-            or_(
-                MediaVault.owner_member_id == actor.member_id,
-                and_(
-                    MediaVault.session_id.in_(attended_ids),
-                    MediaVault.attendee_can_view.is_(True),
-                    MediaVault.status != "archived",
-                    ~MediaVault.id.in_(denied_ids),
-                ),
-                and_(
-                    MediaVaultGrant.member_id == actor.member_id,
-                    MediaVaultGrant.revoked_at.is_(None),
-                    MediaVaultGrant.starts_at <= utc_now(),
-                    MediaVaultGrant.expires_at >= utc_now(),
-                ),
-            )
+        now = utc_now()
+        standing_role = await active_standing_vault_role(
+            db, member_id=actor.member_id, at=now
         )
+        access_clauses = [
+            MediaVault.owner_member_id == actor.member_id,
+            and_(
+                MediaVault.session_id.in_(attended_ids),
+                MediaVault.attendee_can_view.is_(True),
+                MediaVault.status != "archived",
+                ~MediaVault.id.in_(denied_ids),
+            ),
+            and_(
+                MediaVaultGrant.member_id == actor.member_id,
+                MediaVaultGrant.revoked_at.is_(None),
+                MediaVaultGrant.starts_at <= now,
+                MediaVaultGrant.expires_at >= now,
+            ),
+        ]
+        if standing_role:
+            access_clauses.append(
+                and_(
+                    MediaVault.owner_member_id.is_(None),
+                    MediaVault.status != "archived",
+                )
+            )
+        query = query.outerjoin(MediaVaultGrant).where(or_(*access_clauses))
     if capture_from:
         query = query.where(MediaVault.capture_date >= capture_from.date())
     if capture_to:
@@ -1035,6 +1657,10 @@ DEFAULT_VAULT_TAGS = [
     "Water confidence",
     "Progress",
     "Member stories",
+    "Reel",
+    "Social Ready",
+    "Before & After",
+    "Clip",
     "Academy",
     "Club",
     "Community",
@@ -1086,6 +1712,40 @@ def _library_access_conditions(
         )
         .exists()
     )
+    standing_grant = (
+        select(MediaVaultStandingGrant.id)
+        .where(
+            MediaVaultStandingGrant.member_id == actor.member_id,
+            MediaVaultStandingGrant.revoked_at.is_(None),
+            MediaVaultStandingGrant.starts_at <= now,
+            or_(
+                MediaVaultStandingGrant.expires_at.is_(None),
+                MediaVaultStandingGrant.expires_at >= now,
+            ),
+            select(MediaVault.id)
+            .where(
+                MediaVault.id == MediaItem.vault_id,
+                MediaVault.owner_member_id.is_(None),
+                MediaVault.status != "archived",
+                MediaVault.deleted_at.is_(None),
+            )
+            .exists(),
+            or_(
+                MediaVaultStandingGrant.role.in_(["curator", "admin"]),
+                and_(
+                    MediaVaultStandingGrant.role.in_(["viewer", "contributor"]),
+                    or_(
+                        MediaItem.uploaded_by == actor.auth_id,
+                        and_(
+                            MediaItem.review_status.in_(["approved", "published"]),
+                            MediaItem.consent_status == "cleared",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        .exists()
+    )
     owns_collection = (
         select(MediaVault.id)
         .where(
@@ -1111,7 +1771,7 @@ def _library_access_conditions(
         )
         .exists()
     )
-    return [*conditions, or_(grant, owns_collection, attended)]
+    return [*conditions, or_(grant, standing_grant, owns_collection, attended)]
 
 
 @router.get("/library", response_model=VaultMediaListResponse)
@@ -1851,11 +2511,34 @@ async def create_vault(
         initial_status = "open"
     elif current > values["upload_closes_at"]:
         initial_status = "review"
+    settings_json = default_media_coverage_settings()
+    if payload.session_id:
+        try:
+            session_rows = await get_sessions_by_ids(
+                [str(payload.session_id)], calling_service="media"
+            )
+            if session_rows:
+                srow = session_rows[0]
+                if srow.get("session_type"):
+                    settings_json["session_type"] = str(srow["session_type"])
+                if srow.get("location"):
+                    settings_json["session_location"] = str(srow["location"])
+                if srow.get("location_address"):
+                    settings_json["location_address"] = str(srow["location_address"])
+                if srow.get("cohort_id"):
+                    settings_json["cohort_id"] = str(srow["cohort_id"])
+                if srow.get("club_id"):
+                    settings_json["club_id"] = str(srow["club_id"])
+        except Exception:
+            logger.warning(
+                "Could not snapshot session metadata during manual vault creation",
+                exc_info=True,
+            )
     vault = MediaVault(
         **values,
         status=initial_status,
         auto_transcode=False,
-        settings_json=default_media_coverage_settings(),
+        settings_json=settings_json,
         created_by=actor.auth_id,
     )
     db.add(vault)
@@ -2313,7 +2996,10 @@ async def create_member_batch(
 ):
     actor = await resolve_actor(current_user)
     vault = await get_vault_or_404(db, vault_id)
-    await require_vault_role(db, vault=vault, actor=actor, minimum="contributor")
+    role = await require_vault_role(db, vault=vault, actor=actor, minimum="contributor")
+    can_bypass_window = (
+        actor.is_admin or ROLE_RANK.get(role, -1) >= ROLE_RANK["curator"]
+    )
     return await _create_batch(
         db,
         vault=vault,
@@ -2321,7 +3007,7 @@ async def create_member_batch(
         auth_id=actor.auth_id,
         member_id=actor.member_id,
         guest_link=None,
-        bypass_upload_window=actor.is_admin,
+        bypass_upload_window=can_bypass_window,
     )
 
 
@@ -2339,7 +3025,10 @@ async def initiate_member_upload(
 ):
     actor = await resolve_actor(current_user)
     vault = await get_vault_or_404(db, vault_id)
-    await require_vault_role(db, vault=vault, actor=actor, minimum="contributor")
+    role = await require_vault_role(db, vault=vault, actor=actor, minimum="contributor")
+    can_bypass_window = (
+        actor.is_admin or ROLE_RANK.get(role, -1) >= ROLE_RANK["curator"]
+    )
     batch = await _batch_for_actor(db, batch_id, actor=actor)
     if batch.vault_id != vault_id:
         raise HTTPException(status_code=404, detail="Batch not found in this vault")
@@ -2350,7 +3039,7 @@ async def initiate_member_upload(
         uploader_id=actor.auth_id,
         actor_member_id=actor.member_id,
         request=request,
-        bypass_upload_window=actor.is_admin,
+        bypass_upload_window=can_bypass_window,
     )
 
 
@@ -2439,6 +3128,11 @@ async def list_vault_items(
     media_type: Optional[str] = None,
     processing_status: str = "ready",
     label: Optional[str] = None,
+    min_rating: Optional[int] = Query(default=None, ge=1, le=5),
+    ready_for_social: bool = False,
+    sort: Literal[
+        "newest", "oldest", "duration_desc", "duration_asc", "rating_desc", "filename"
+    ] = "newest",
     search: Optional[str] = None,
     duplicate_only: bool = False,
     page: int = Query(default=1, ge=1),
@@ -2462,17 +3156,26 @@ async def list_vault_items(
     elif not actor.is_admin:
         conditions.append(MediaItem.processing_status == "ready")
     if role in {"viewer", "contributor"} and not actor.is_admin:
-        # Explicit Vault grants permit collaboration; automatic attendance
-        # never widens private or individually selected recording audiences.
+        # Explicit Vault grants (or standing operational grants) permit collaboration;
+        # automatic attendance never widens private or individually selected recording audiences.
+        now = utc_now()
         active_grant = await db.scalar(
             select(MediaVaultGrant.id).where(
                 MediaVaultGrant.vault_id == vault.id,
                 MediaVaultGrant.member_id == actor.member_id,
                 MediaVaultGrant.revoked_at.is_(None),
-                MediaVaultGrant.starts_at <= utc_now(),
-                MediaVaultGrant.expires_at >= utc_now(),
+                MediaVaultGrant.starts_at <= now,
+                MediaVaultGrant.expires_at >= now,
             )
         )
+        if (
+            not active_grant
+            and vault.owner_member_id is None
+            and vault.status != "archived"
+        ):
+            active_grant = await active_standing_vault_role(
+                db, member_id=actor.member_id, at=now
+            )
         allowed = and_(
             MediaItem.review_status.in_(["approved", "published"]),
             MediaItem.consent_status == "cleared",
@@ -2509,6 +3212,11 @@ async def list_vault_items(
         conditions.append(MediaItem.review_status == review_status)
     if consent_status:
         conditions.append(MediaItem.consent_status == consent_status)
+    if ready_for_social:
+        conditions.append(MediaItem.review_status.in_(["approved", "published"]))
+        conditions.append(MediaItem.consent_status == "cleared")
+    if min_rating is not None:
+        conditions.append(MediaItem.rating >= min_rating)
     if media_type:
         conditions.append(MediaItem.media_type == media_type.upper())
     if label:
@@ -2519,6 +3227,7 @@ async def list_vault_items(
             or_(
                 MediaItem.original_filename.ilike(term),
                 cast(MediaItem.vault_labels, String).ilike(term),
+                MediaItem.review_notes.ilike(term),
             )
         )
     if duplicate_only:
@@ -2526,14 +3235,55 @@ async def list_vault_items(
     total = int(
         await db.scalar(select(func.count(MediaItem.id)).where(*conditions)) or 0
     )
+    duration_expr = cast(MediaItem.metadata_info["duration_seconds"].astext, Float)
+    order_by_clauses = {
+        "newest": (
+            desc(func.coalesce(MediaItem.captured_at, MediaItem.created_at)),
+            desc(MediaItem.id),
+        ),
+        "oldest": (
+            asc(func.coalesce(MediaItem.captured_at, MediaItem.created_at)),
+            asc(MediaItem.id),
+        ),
+        "duration_desc": (
+            desc(func.coalesce(duration_expr, 0.0)),
+            desc(MediaItem.created_at),
+        ),
+        "duration_asc": (
+            asc(func.coalesce(duration_expr, 999999.0)),
+            desc(MediaItem.created_at),
+        ),
+        "rating_desc": (
+            desc(func.coalesce(MediaItem.rating, 0)),
+            desc(MediaItem.created_at),
+        ),
+        "filename": (
+            asc(func.coalesce(MediaItem.original_filename, "")),
+            desc(MediaItem.created_at),
+        ),
+    }[sort]
     result = await db.execute(
         select(MediaItem)
         .where(*conditions)
-        .order_by(desc(func.coalesce(MediaItem.captured_at, MediaItem.created_at)))
+        .order_by(*order_by_clauses)
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
     items = list(result.scalars())
+    featured_by_item: dict[uuid.UUID, list[uuid.UUID]] = {}
+    if items:
+        featured_rows = (
+            await db.execute(
+                select(
+                    MediaItemFeaturedMember.media_item_id,
+                    MediaItemFeaturedMember.member_id,
+                ).where(
+                    MediaItemFeaturedMember.media_item_id.in_([i.id for i in items])
+                )
+            )
+        ).all()
+        for item_id, member_id in featured_rows:
+            featured_by_item.setdefault(item_id, []).append(member_id)
     missing_thumbnails: list[MediaItem] = []
     for item in items:
         if item.processing_status != "ready" or item.thumbnail_object_key:
@@ -2559,7 +3309,12 @@ async def list_vault_items(
         if queue_failed:
             await db.commit()
     return VaultMediaListResponse(
-        items=[await _media_response(item) for item in items],
+        items=[
+            await _media_response(
+                item, featured_member_ids=featured_by_item.get(item.id, [])
+            )
+            for item in items
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -2575,7 +3330,7 @@ async def request_member_clip(
     current_user: AuthUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Queue a short derivative from an existing private playback proxy."""
+    """Queue a short clip derivative or (for curators/admins) save a trimmed clip into the vault."""
     actor = await resolve_actor(current_user)
     is_admin = bool(getattr(actor, "is_admin", False))
     member_id = getattr(actor, "member_id", None)
@@ -2586,16 +3341,30 @@ async def request_member_clip(
     if not item or not item.vault_id:
         raise HTTPException(status_code=404, detail="Recording unavailable")
     vault = await get_vault_or_404(db, item.vault_id)
+    vault_role: Optional[str] = "admin" if is_admin else None
     if not is_admin:
+        vault_role = await effective_vault_role(db, vault_id=vault.id, actor=actor)
+    is_curator_or_admin = is_admin or vault_role in {"curator", "admin"}
+    if payload.save_to_vault and not is_curator_or_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Only vault curators and administrators can save clips to a vault",
+        )
+    if not is_curator_or_admin:
         if not item.allow_member_clips or not await _member_can_view_video(
             db, member_id=member_id, item=item, vault=vault
         ):
             raise HTTPException(
                 status_code=403, detail="Clipping is not permitted for this recording"
             )
-    if not item.proxy_object_key:
+    has_source = bool(
+        (getattr(item, "object_key", None) or item.proxy_object_key)
+        if payload.save_to_vault
+        else item.proxy_object_key
+    )
+    if not has_source:
         raise HTTPException(status_code=409, detail="Playback preview is not ready yet")
-    if not is_admin and member_id:
+    if not is_curator_or_admin and member_id:
         since = utc_now() - timedelta(days=1)
         clip_count = await db.scalar(
             select(func.count(MediaVaultClip.id)).where(
@@ -2608,6 +3377,9 @@ async def request_member_clip(
     resolved_clip_member_id = member_id or (
         uuid.UUID(str(auth_id)) if auth_id else uuid.uuid4()
     )
+    requested_by_role = (
+        "admin" if is_admin else ("curator" if is_curator_or_admin else "member")
+    )
     clip = MediaVaultClip(
         id=uuid.uuid4(),
         media_item_id=item.id,
@@ -2615,6 +3387,10 @@ async def request_member_clip(
         start_ms=payload.start_ms,
         end_ms=payload.end_ms,
         status="pending",
+        requested_by_role=requested_by_role,
+        save_to_vault=bool(payload.save_to_vault and is_curator_or_admin),
+        clip_title=payload.title.strip() if payload.title else None,
+        clip_labels=list(payload.labels or []),
         expires_at=utc_now() + timedelta(hours=24),
     )
     db.add(clip)
@@ -2635,6 +3411,8 @@ async def request_member_clip(
         start_ms=clip.start_ms,
         end_ms=clip.end_ms,
         expires_at=clip.expires_at,
+        save_to_vault=clip.save_to_vault,
+        saved_media_item_id=clip.saved_media_item_id,
     )
 
 
@@ -2652,7 +3430,11 @@ async def get_my_member_clip(
         raise HTTPException(status_code=404, detail="Clip not found")
     item = await db.get(MediaItem, clip.media_item_id)
     vault = await db.get(MediaVault, item.vault_id) if item else None
-    if not is_admin:
+    is_curator_or_admin = is_admin
+    if not is_admin and vault:
+        role = await effective_vault_role(db, vault_id=vault.id, actor=actor)
+        is_curator_or_admin = role in {"curator", "admin"}
+    if not is_curator_or_admin:
         if (
             not item
             or not vault
@@ -2662,14 +3444,21 @@ async def get_my_member_clip(
             )
         ):
             raise HTTPException(status_code=403, detail="Recording access was revoked")
-    if clip.expires_at <= utc_now():
+    if not getattr(clip, "save_to_vault", False) and clip.expires_at <= utc_now():
         raise HTTPException(status_code=410, detail="Clip expired")
     url = None
     if clip.status == "ready" and clip.object_key:
+        download_stem = (
+            _safe_filename(clip.clip_title)
+            if getattr(clip, "clip_title", None)
+            else f"swimbuddz-swim-clip-{clip.id}"
+        )
+        if not download_stem.lower().endswith(".mp4"):
+            download_stem = f"{download_stem}.mp4"
         url, method = await storage_service.generate_private_download_url(
             file_key=clip.object_key,
             expiration=settings.MEDIA_VAULT_SIGNED_URL_TTL_SECONDS,
-            download_name=f"swimbuddz-swim-clip-{clip.id}.mp4",
+            download_name=download_stem,
         )
         await write_audit(
             db,
@@ -2686,20 +3475,49 @@ async def get_my_member_clip(
         start_ms=clip.start_ms,
         end_ms=clip.end_ms,
         expires_at=clip.expires_at,
+        save_to_vault=bool(getattr(clip, "save_to_vault", False)),
+        saved_media_item_id=getattr(clip, "saved_media_item_id", None),
         download_url=url,
         error_message=clip.error_message if clip.status == "failed" else None,
     )
+
+
+@router.get("/{vault_id}/member-search", response_model=list[CuratorMemberOption])
+async def search_members_for_vault_curation(
+    vault_id: uuid.UUID,
+    q: str = Query(min_length=2, max_length=120),
+    limit: int = Query(default=15, ge=1, le=30),
+    current_user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Curator-scoped swimmer lookup for tagging featured members and individual sharing."""
+    actor = await resolve_actor(current_user)
+    vault = await get_vault_or_404(db, vault_id)
+    await require_vault_role(db, vault=vault, actor=actor, minimum="curator")
+    rows = await search_members(q.strip(), calling_service="media", limit=limit)
+    return [
+        CuratorMemberOption(
+            id=uuid.UUID(str(row["id"])),
+            first_name=str(row.get("first_name") or ""),
+            last_name=str(row.get("last_name") or ""),
+            email=row.get("email"),
+        )
+        for row in rows
+        if row.get("id")
+    ]
 
 
 @router.patch("/{vault_id}/items/visibility", response_model=dict)
 async def change_session_media_visibility(
     vault_id: uuid.UUID,
     payload: SessionMediaPolicyUpdate,
-    current_user: AuthUser = Depends(require_admin),
+    current_user: AuthUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Admins decide whether reviewed footage may be seen by attendees."""
+    """Curators and admins decide whether reviewed footage may be seen by attendees."""
+    actor = await resolve_actor(current_user)
     vault = await get_vault_or_404(db, vault_id)
+    await require_vault_role(db, vault=vault, actor=actor, minimum="curator")
     ids = set(payload.media_item_ids)
     items = list(
         (
@@ -2873,11 +3691,13 @@ async def request_my_shared_preview(
 async def assign_media_to_swimmers_or_session(
     vault_id: uuid.UUID,
     payload: MediaAssignmentRequest,
-    current_user: AuthUser = Depends(require_admin),
+    current_user: AuthUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Associate existing media; optionally grant explicitly approved access."""
+    actor = await resolve_actor(current_user)
     vault = await get_vault_or_404(db, vault_id)
+    await require_vault_role(db, vault=vault, actor=actor, minimum="curator")
     ids = set(payload.media_item_ids)
     items = list(
         (
@@ -3023,11 +3843,13 @@ async def assign_media_to_swimmers_or_session(
 async def share_vault_videos_with_members(
     vault_id: uuid.UUID,
     payload: MemberVideoShareRequest,
-    current_user: AuthUser = Depends(require_admin),
+    current_user: AuthUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Explicit sharing; attendance by itself is never permission to see recordings."""
-    await get_vault_or_404(db, vault_id)
+    actor = await resolve_actor(current_user)
+    vault = await get_vault_or_404(db, vault_id)
+    await require_vault_role(db, vault=vault, actor=actor, minimum="curator")
     ids = list(set(payload.media_item_ids))
     member_ids = list(set(payload.member_ids))
     rows = await db.scalars(
@@ -3152,8 +3974,23 @@ async def review_item(
     )
     if not item:
         raise HTTPException(status_code=404, detail="Vault media not found")
-    for key, value in payload.model_dump(exclude_unset=True).items():
-        setattr(item, "vault_labels" if key == "labels" else key, value)
+    updates = payload.model_dump(exclude_unset=True)
+    replace_labels = updates.pop("labels", None)
+    add_labels = updates.pop("add_labels", None)
+    remove_labels = updates.pop("remove_labels", None)
+    for key, value in updates.items():
+        setattr(item, key, value)
+    if (
+        replace_labels is not None
+        or add_labels is not None
+        or remove_labels is not None
+    ):
+        item.vault_labels = _apply_label_mutations(
+            item.vault_labels,
+            replace=replace_labels,
+            add_labels=add_labels,
+            remove_labels=remove_labels,
+        )
     item.reviewed_by = actor.auth_id
     item.reviewed_at = utc_now()
     await db.commit()
@@ -3180,9 +4017,24 @@ async def bulk_review_items(
     )
     items = list(rows.scalars().all())
     updates = payload.model_dump(exclude={"media_item_ids"}, exclude_unset=True)
+    replace_labels = updates.pop("labels", None)
+    add_labels = updates.pop("add_labels", None)
+    remove_labels = updates.pop("remove_labels", None)
+    has_label_mutation = (
+        replace_labels is not None
+        or add_labels is not None
+        or remove_labels is not None
+    )
     for item in items:
         for key, value in updates.items():
-            setattr(item, "vault_labels" if key == "labels" else key, value)
+            setattr(item, key, value)
+        if has_label_mutation:
+            item.vault_labels = _apply_label_mutations(
+                item.vault_labels,
+                replace=replace_labels,
+                add_labels=add_labels,
+                remove_labels=remove_labels,
+            )
         item.reviewed_by = actor.auth_id
         item.reviewed_at = utc_now()
     await db.commit()

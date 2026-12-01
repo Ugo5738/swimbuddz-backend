@@ -25,6 +25,7 @@ from services.media_service.models.vault import (
     MediaVault,
     MediaVaultExport,
     MediaVaultGrant,
+    MediaVaultStandingGrant,
     MediaVaultAttendanceDeny,
     MediaVaultGuestLink,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "MediaAuditLog",
     "MediaVault",
     "MediaVaultGrant",
+    "MediaVaultStandingGrant",
     "MediaVaultAttendanceDeny",
     "MediaItemMemberShare",
     "MediaItemFeaturedMember",
