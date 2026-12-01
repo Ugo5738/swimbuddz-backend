@@ -651,6 +651,12 @@ The opt-out lives on `notification_preferences.email_birthday` (boolean, default
 
 ## 8. Payments
 
+The Community checkout return uses the member-owned payment record from
+`GET /api/v1/payments/me` and the Paystack verification endpoint. The dashboard
+is the default destination once the record has `purpose: community`,
+`status: paid` and `entitlement_applied_at` populated. Unverified bank-transfer
+receipts stay in Payments & Credits for review.
+
 ### Payment Intents
 
 #### `POST /api/v1/payments/intents`
@@ -864,6 +870,23 @@ The opt-out lives on `notification_preferences.email_birthday` (boolean, default
 - **Description:** Upload media to gallery
 - **Body:** Multipart form with file
 - **Response 201:** `MediaItemRead`
+
+### Session Media Vaults & Curator Operations (`ADR-012`)
+
+- `GET /api/v1/media/vaults` — List vaults accessible to the caller (admin, explicit per-vault grants, standing operational grants excluding personal vaults, or verified session attendance). Returns `session_type`, `programme_label` (`Academy`/`Club`/`Community`/`Event`/`Standalone`), `location_area`, `item_count`, `video_count`, `photo_count`, `pending_review_count`, `shortlisted_count`, `approved_count`, and `social_ready_count`.
+- `GET /api/v1/media/vaults/my-assignments/summary` — Lightweight assignment summary (`has_assignments`, `assigned_vault_count`, `non_empty_vault_count`, `pending_review_count`, `is_standing_curator`, `highest_role`) for conditional member sidebar and dashboard navigation.
+- `GET /api/v1/media/vaults/standing-grants` (Admin) — List standing operational vault grants (`media_vault_standing_grants`) enriched with member identity.
+- `POST /api/v1/media/vaults/standing-grants` (Admin) — Create or reactivate an ongoing or dated standing grant (`curator`/`contributor`/`viewer`) covering all active operational vaults (existing and future) while strictly excluding member-owned personal vaults.
+- `DELETE /api/v1/media/vaults/standing-grants/{grant_id}` (Admin) — Immediately revoke a standing grant across all operational vaults.
+- `GET /api/v1/media/vaults/{vault_id}/items` — List vault items with filters (`review_status`, `consent_status`, `media_type`, `label`, `min_rating`, `ready_for_social`, `search` including `review_notes`, `duplicate_only`, `sort`). Includes `source_media_id` and `featured_member_ids`.
+- `PATCH /api/v1/media/vaults/{vault_id}/items` & `PATCH /api/v1/media/vaults/{vault_id}/items/{item_id}` (Curator+) — Review status, consent, rating, `review_notes`, and label mutations (`labels` replace, `add_labels` additive, `remove_labels` subtractive).
+- `PATCH /api/v1/media/vaults/{vault_id}/items/visibility` (Curator+) — Update member visibility (`private`/`selected_members`/`session_participants`, `allow_member_clips`, `allow_member_downloads`) on approved + consent-cleared items.
+- `PATCH /api/v1/media/vaults/{vault_id}/items/assignment` (Curator+) — Tag featured swimmers and/or associate session without reuploading originals.
+- `POST /api/v1/media/vaults/{vault_id}/items/shares` (Curator+) — Grant or revoke explicit individual member access on approved + consent-cleared items.
+- `GET /api/v1/media/vaults/{vault_id}/member-search?q=...` (Curator+) — Curator-scoped member lookup for tagging featured swimmers and individual sharing.
+- `POST /api/v1/media/vaults/my-videos/{media_item_id}/clips` & `GET /api/v1/media/vaults/my-videos/clips/{clip_id}` — Cut video clips. Admins and vault curators are exempt from `allow_member_clips`, attendee verification, and the 5-clip daily member cap, and may pass `save_to_vault=true` (with optional `title` and `labels`) to persist a trimmed H.264/AAC MP4 as a new `MediaItem` linked via `source_media_id` while keeping the source original immutable.
+- `POST /api/v1/media/vaults/{vault_id}/batches` & `.../uploads/initiate` (Contributor+; Curators and Admins bypass the 72-hour upload window to upload edited videos into past vaults).
+- `POST/GET /api/v1/media/vaults/{vault_id}/exports` & `POST .../exports/{export_id}/download` (Curator+) — Build and download asynchronous original ZIP and Social 4:5 derivative bundles.
 
 ---
 

@@ -10,7 +10,10 @@ It is deliberately separate from the public gallery.
   retention intent.
 - `media` volunteer assignments become expiring `contributor` grants.
   `gallery_support` assignments become `curator` grants. Admins can sync these
-  assignments or add/revoke grants manually.
+  assignments, add/revoke per-vault grants, or assign a **standing curator
+  grant** (`media_vault_standing_grants`) that automatically covers all active
+  operational vaults (existing and future) while strictly excluding member-owned
+  personal vaults (`owner_member_id IS NOT NULL`).
 - An admin can create an expiring, revocable guest capability link. Only its
   SHA-256 hash is stored. The plaintext link is shown once.
 - Originals live under `vaults/<date>/<vault-id>/originals/...` in the private
@@ -39,13 +42,28 @@ any access permissions.
 
 ## Review, consent and publication
 
-Curators can filter, search, rate, shortlist, approve/reject, mark consent
-clear/restricted, flag sample-fingerprint duplicate candidates, request review
-previews, download originals, build asynchronous ZIP exports, and publish
-approved/consent-cleared selections. Takedown requests immediately set the
+Curators can filter, search, sort, rate, shortlist, approve/reject, mark consent
+clear/restricted, add/remove labels without overwriting existing tags, record
+curator `review_notes`, tag featured swimmers, manage member visibility and
+individual sharing on approved + consent-cleared items, cut clips (exempt from
+the member daily limit) and save trimmed clips back into the vault without
+altering the immutable original, upload edited cuts outside the 72-hour
+contributor window, flag sample-fingerprint duplicate candidates, request review
+previews, download originals, build and download asynchronous ZIP / Social 4:5
+exports, and publish approved/consent-cleared selections. Destructive S3
+deletion, vault settings/retention, and access grant management remain
+admin-only. Takedown requests immediately set the
 source item to `takedown` consent status so it cannot pass publication checks.
 Original ZIP exports stream through a bounded-memory multipart writer directly
 into S3, so archive size is not limited by media-worker container disk.
+
+### Curator handoff to the social team
+
+1. Open **Media Curator → Assigned Vaults** from the sidebar (or `/account/media-vault?view=assignments`). Filter to **Needs review** or **Has media** (and optionally filter by Academy/Club/Community or location such as Yaba).
+2. Click any video or photo to open the in-player lightbox. Use **Previous / Next** (or arrow keys) to triage rapidly: **Shortlist**, **Approve**, **Consent clear**, **Restrict**, add **Tags**, and save **Curator Notes** (e.g., suggested Reel captions or timestamps).
+3. To cut a clip in-browser, click **Cut video / Save clip**, use **Set Start / Set End** from the current playback time, preview the range, and either **Save clip to vault** (creates a tagged, playable cut in the vault without modifying the original) or **Download clip**. Edited videos can also be uploaded directly via **Upload / Add Edits** even after the 72-hour upload window closes.
+4. For member access, set **Visibility** (`Session attendees` or `Selected members`), **Tag swimmers** featured in the footage, or **Share with member** on approved, consent-cleared items.
+5. For social media handoff, filter by **Ready for Social** (approved + consent cleared), select picks, click **Build ZIP** or **Social 4:5**, and download the finished bundle from the **Exports** tab (or let the social handler browse approved/cleared picks with your notes directly). **Publish** copies approved + cleared originals into the public SwimBuddz gallery.
 
 ## Transfer ledger
 
