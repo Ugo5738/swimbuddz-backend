@@ -64581,6 +64581,173 @@
         }
       }
     },
+    "/api/v1/media/vaults/my-assignments/summary": {
+      "get": {
+        "tags": [
+          "media-vaults"
+        ],
+        "summary": "Get My Vault Assignment Summary",
+        "description": "Lightweight summary of a member's active contributor/curator/admin vault assignments.\n\nAvoids cross-service attendance calls so MemberLayout and Dashboard can\nconditionally surface Media Curator navigation with minimal latency.",
+        "operationId": "get_my_vault_assignment_summary_media_vaults_my_assignments_summary_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultAssignmentSummaryResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media/vaults/standing-grants": {
+      "get": {
+        "tags": [
+          "media-vaults"
+        ],
+        "summary": "List Standing Grants",
+        "description": "List standing operational media vault curators/collaborators (Admin only).",
+        "operationId": "list_standing_grants_media_vaults_standing_grants_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "include_revoked",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Revoked"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/StandingGrantResponse"
+                  },
+                  "title": "Response List Standing Grants Media Vaults Standing Grants Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "media-vaults"
+        ],
+        "summary": "Create Standing Grant",
+        "description": "Assign a member a standing role across all existing and future operational vaults.",
+        "operationId": "create_standing_grant_media_vaults_standing_grants_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StandingGrantCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StandingGrantResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/vaults/standing-grants/{grant_id}": {
+      "delete": {
+        "tags": [
+          "media-vaults"
+        ],
+        "summary": "Revoke Standing Grant",
+        "description": "Revoke a standing media vault grant immediately across all operational vaults.",
+        "operationId": "revoke_standing_grant_media_vaults_standing_grants__grant_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "grant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Grant Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/media/vaults": {
       "get": {
         "tags": [
@@ -66508,6 +66675,52 @@
             }
           },
           {
+            "name": "min_rating",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 5,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Min Rating"
+            }
+          },
+          {
+            "name": "ready_for_social",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Ready For Social"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "newest",
+                "oldest",
+                "duration_desc",
+                "duration_asc",
+                "rating_desc",
+                "filename"
+              ],
+              "type": "string",
+              "default": "newest",
+              "title": "Sort"
+            }
+          },
+          {
             "name": "search",
             "in": "query",
             "required": false,
@@ -66647,7 +66860,7 @@
           "media-vaults"
         ],
         "summary": "Request Member Clip",
-        "description": "Queue a short derivative from an existing private playback proxy.",
+        "description": "Queue a short clip derivative or (for curators/admins) save a trimmed clip into the vault.",
         "operationId": "request_member_clip_media_vaults_my_videos__media_item_id__clips_post",
         "security": [
           {
@@ -66748,13 +66961,89 @@
         }
       }
     },
+    "/api/v1/media/vaults/{vault_id}/member-search": {
+      "get": {
+        "tags": [
+          "media-vaults"
+        ],
+        "summary": "Search Members For Vault Curation",
+        "description": "Curator-scoped swimmer lookup for tagging featured members and individual sharing.",
+        "operationId": "search_members_for_vault_curation_media_vaults__vault_id__member_search_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "vault_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Vault Id"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 120,
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 30,
+              "minimum": 1,
+              "default": 15,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CuratorMemberOption"
+                  },
+                  "title": "Response Search Members For Vault Curation Media Vaults  Vault Id  Member Search Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/media/vaults/{vault_id}/items/visibility": {
       "patch": {
         "tags": [
           "media-vaults"
         ],
         "summary": "Change Session Media Visibility",
-        "description": "Admins decide whether reviewed footage may be seen by attendees.",
+        "description": "Curators and admins decide whether reviewed footage may be seen by attendees.",
         "operationId": "change_session_media_visibility_media_vaults__vault_id__items_visibility_patch",
         "security": [
           {
@@ -98508,6 +98797,17 @@
             ],
             "title": "Location Name"
           },
+          "location_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location Address"
+          },
           "location": {
             "anyOf": [
               {
@@ -98518,6 +98818,17 @@
               }
             ],
             "title": "Location"
+          },
+          "cohort_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cohort Id"
           },
           "club_id": {
             "anyOf": [
@@ -150912,6 +151223,36 @@
             ],
             "title": "Labels"
           },
+          "add_labels": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Add Labels"
+          },
+          "remove_labels": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remove Labels"
+          },
           "media_item_ids": {
             "items": {
               "type": "string",
@@ -151022,6 +151363,31 @@
             "type": "integer",
             "exclusiveMinimum": 0.0,
             "title": "End Ms"
+          },
+          "save_to_vault": {
+            "type": "boolean",
+            "title": "Save To Vault",
+            "default": false
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 160
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Labels"
           }
         },
         "type": "object",
@@ -151054,6 +151420,23 @@
             "type": "string",
             "format": "date-time",
             "title": "Expires At"
+          },
+          "save_to_vault": {
+            "type": "boolean",
+            "title": "Save To Vault",
+            "default": false
+          },
+          "saved_media_item_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Saved Media Item Id"
           },
           "download_url": {
             "anyOf": [
@@ -151109,6 +151492,41 @@
           "etag"
         ],
         "title": "CompletedPart"
+      },
+      "CuratorMemberOption": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "first_name": {
+            "type": "string",
+            "title": "First Name"
+          },
+          "last_name": {
+            "type": "string",
+            "title": "Last Name"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "first_name",
+          "last_name"
+        ],
+        "title": "CuratorMemberOption"
       },
       "DownloadAuthorizationResponse": {
         "properties": {
@@ -152608,6 +153026,36 @@
               }
             ],
             "title": "Labels"
+          },
+          "add_labels": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Add Labels"
+          },
+          "remove_labels": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remove Labels"
           }
         },
         "type": "object",
@@ -152810,6 +153258,171 @@
         "type": "object",
         "title": "SiteAssetUpdate",
         "description": "Schema for updating a site asset."
+      },
+      "StandingGrantCreate": {
+        "properties": {
+          "member_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Member Id"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "viewer",
+              "contributor",
+              "curator"
+            ],
+            "title": "Role",
+            "default": "curator"
+          },
+          "starts_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Starts At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "can_download_originals": {
+            "type": "boolean",
+            "title": "Can Download Originals",
+            "default": true
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "member_id"
+        ],
+        "title": "StandingGrantCreate",
+        "description": "Assign an ongoing or dated standing role across all operational vaults."
+      },
+      "StandingGrantResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "member_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Member Id"
+          },
+          "member_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Member Name"
+          },
+          "member_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Member Email"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Starts At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "can_download_originals": {
+            "type": "boolean",
+            "title": "Can Download Originals"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "member_id",
+          "role",
+          "starts_at",
+          "can_download_originals",
+          "created_at"
+        ],
+        "title": "StandingGrantResponse"
       },
       "TakedownCreate": {
         "properties": {
@@ -153109,6 +153722,48 @@
           "updated_at"
         ],
         "title": "UploadBatchResponse"
+      },
+      "VaultAssignmentSummaryResponse": {
+        "properties": {
+          "has_assignments": {
+            "type": "boolean",
+            "title": "Has Assignments",
+            "default": false
+          },
+          "assigned_vault_count": {
+            "type": "integer",
+            "title": "Assigned Vault Count",
+            "default": 0
+          },
+          "non_empty_vault_count": {
+            "type": "integer",
+            "title": "Non Empty Vault Count",
+            "default": 0
+          },
+          "pending_review_count": {
+            "type": "integer",
+            "title": "Pending Review Count",
+            "default": 0
+          },
+          "is_standing_curator": {
+            "type": "boolean",
+            "title": "Is Standing Curator",
+            "default": false
+          },
+          "highest_role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Highest Role"
+          }
+        },
+        "type": "object",
+        "title": "VaultAssignmentSummaryResponse"
       },
       "VaultCreate": {
         "properties": {
@@ -153516,6 +154171,18 @@
             "format": "uuid",
             "title": "Vault Id"
           },
+          "source_media_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Media Id"
+          },
           "source_session_id": {
             "anyOf": [
               {
@@ -153651,6 +154318,14 @@
             },
             "type": "array",
             "title": "Labels"
+          },
+          "featured_member_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "Featured Member Ids"
           },
           "session_visibility": {
             "type": "string",
@@ -153995,6 +154670,76 @@
             "type": "integer",
             "title": "Pending Review Count",
             "default": 0
+          },
+          "video_count": {
+            "type": "integer",
+            "title": "Video Count",
+            "default": 0
+          },
+          "photo_count": {
+            "type": "integer",
+            "title": "Photo Count",
+            "default": 0
+          },
+          "shortlisted_count": {
+            "type": "integer",
+            "title": "Shortlisted Count",
+            "default": 0
+          },
+          "approved_count": {
+            "type": "integer",
+            "title": "Approved Count",
+            "default": 0
+          },
+          "social_ready_count": {
+            "type": "integer",
+            "title": "Social Ready Count",
+            "default": 0
+          },
+          "session_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Type"
+          },
+          "programme_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Programme Label"
+          },
+          "location_area": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location Area"
+          },
+          "cohort_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cohort Id"
           }
         },
         "type": "object",
