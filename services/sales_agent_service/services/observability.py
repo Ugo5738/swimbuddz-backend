@@ -136,7 +136,10 @@ def record_turn_trace(
                     "total": prompt_tokens + completion_tokens,
                 },
             ).end()
-            return turn.trace_id
+            trace_id = turn.trace_id
+        if hasattr(client, "flush"):
+            client.flush()
+        return trace_id
     except Exception as exc:
         logger.warning("Langfuse trace emission failed: %s", exc)
         return None
@@ -169,5 +172,7 @@ def record_owner_feedback_score(
             value=value,
             comment=owner_edit_reason or approval_status,
         )
+        if hasattr(client, "flush"):
+            client.flush()
     except Exception as exc:
         logger.warning("Langfuse feedback score emission failed: %s", exc)

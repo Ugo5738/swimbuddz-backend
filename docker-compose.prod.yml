@@ -653,7 +653,8 @@ services:
   n8n:
     # Self-hosted n8n Community Edition behind Traefik TLS (ADR-027).
     # Memory-capped at 512m with persistent SQLite volume so it runs safely on the shared box.
-    image: docker.n8n.io/n8nio/n8n:1.118.2
+    # Pinned to 1.123.22+ (patches GHSA-vpcf-gvg4-6qwr / CVE-2026-27577 on 1.x line).
+    image: docker.n8n.io/n8nio/n8n:1.123.22
     container_name: swimbuddz_n8n
     mem_limit: 512m
     memswap_limit: 1g

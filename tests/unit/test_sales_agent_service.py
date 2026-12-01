@@ -234,6 +234,62 @@ def test_parse_meta_webhook_dm_and_echo():
     assert events[1].external_user_id == "prospect_99"
 
 
+def test_parse_meta_webhook_changes_test_payload_and_string_timestamp():
+    """Meta Dashboard 'Send to server' & newer IG webhooks send `entry[].changes[]`."""
+    payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "0",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "sender": {"id": "12334"},
+                            "recipient": {"id": "23245"},
+                            "timestamp": "1527459824",
+                            "message": {
+                                "mid": "random_mid",
+                                "text": "random_text",
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    events = parse_meta_webhook_payload(payload)
+    assert len(events) == 1
+    assert events[0].external_account_id == "23245"
+    assert events[0].external_user_id == "12334"
+    assert events[0].external_message_id == "random_mid"
+    assert events[0].text == "random_text"
+    assert events[0].timestamp is not None
+
+
+def test_infer_candidate_intents_separates_price_inquiries_from_objections():
+    from services.sales_agent_service.services.runner import infer_candidate_intents
+
+    inquiry = infer_candidate_intents(
+        "I'm a beginner in Yaba. When is the next class and how much does it cost?",
+        {"location": "Yaba", "swim_level": "beginner"},
+    )
+    assert inquiry[0] == "academy_sales"
+    assert "pricing_objection" not in inquiry
+
+    objection = infer_candidate_intents(
+        "₦165k is too expensive abeg, can you give me a discount or 1 month?",
+        {"location": "Yaba", "swim_level": "beginner"},
+    )
+    assert objection[0] == "pricing_objection"
+
+    receipt = infer_candidate_intents(
+        "I just transferred 165k, here is my receipt",
+        {},
+    )
+    assert receipt[0] == "escalation_and_safety"
+
+
 # ── 3. Deterministic Policy Gate Invariants ──────────────────────────────────
 
 
@@ -718,6 +774,7 @@ def test_langfuse_emits_trace_and_owner_feedback_when_configured():
             value=0.6,
             comment="Shortened closing",
         )
+        assert fake_client.flush.call_count == 2
 
     s_base = MagicMock(
         LANGFUSE_BASE_URL="https://us.cloud.langfuse.com", LANGFUSE_HOST=""

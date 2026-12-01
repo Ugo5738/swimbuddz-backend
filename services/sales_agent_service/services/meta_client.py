@@ -54,13 +54,105 @@ def verify_meta_signature(
     return hmac.compare_digest(received_sig, expected_sig)
 
 
+def _parse_meta_timestamp(raw_ts: Any) -> Optional[datetime]:
+    """Parse Meta webhook timestamp (int, float, or numeric string in s/ms)."""
+    if isinstance(raw_ts, str):
+        raw_ts = raw_ts.strip()
+        if not raw_ts:
+            return None
+        try:
+            raw_ts = float(raw_ts)
+        except ValueError:
+            return None
+    if isinstance(raw_ts, (int, float)):
+        seconds = raw_ts / 1000.0 if raw_ts > 10_000_000_000 else float(raw_ts)
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    return None
+
+
+def _normalize_messaging_item(
+    *,
+    platform: str,
+    entry_account_id: str,
+    msg_event: dict[str, Any],
+) -> Optional[NormalizedInboundEvent]:
+    sender_id = str((msg_event.get("sender") or {}).get("id") or "")
+    recipient_id = str((msg_event.get("recipient") or {}).get("id") or "")
+    event_ts = _parse_meta_timestamp(msg_event.get("timestamp"))
+    # Meta's dashboard test payloads use entry.id == "0"; prefer recipient/sender ID then.
+    clean_entry_id = "" if entry_account_id in {"", "0"} else entry_account_id
+
+    message_obj = msg_event.get("message")
+    postback_obj = msg_event.get("postback")
+
+    if message_obj:
+        if message_obj.get("is_deleted"):
+            return None
+        is_echo = bool(message_obj.get("is_echo", False))
+        mid = str(message_obj.get("mid") or "")
+        if not mid:
+            return None
+
+        text = message_obj.get("text")
+        attachments = message_obj.get("attachments") or []
+        media_type: Optional[str] = None
+        media_url: Optional[str] = None
+        if attachments and isinstance(attachments, list):
+            first = attachments[0] or {}
+            media_type = first.get("type")
+            media_url = (first.get("payload") or {}).get("url")
+
+        account_id = clean_entry_id or (sender_id if is_echo else recipient_id)
+        prospect_id = recipient_id if is_echo else sender_id
+        if not account_id or not prospect_id:
+            return None
+
+        return NormalizedInboundEvent(
+            platform=platform,
+            external_account_id=account_id,
+            external_user_id=prospect_id,
+            external_thread_id=f"{account_id}:{prospect_id}",
+            external_message_id=mid,
+            text=text,
+            media_type=media_type,
+            media_url=media_url,
+            is_echo=is_echo,
+            timestamp=event_ts,
+            raw_payload=msg_event,
+        )
+
+    if postback_obj:
+        mid = str(
+            postback_obj.get("mid") or f"pb_{sender_id}_{msg_event.get('timestamp')}"
+        )
+        account_id = clean_entry_id or recipient_id
+        if not account_id or not sender_id:
+            return None
+        text = postback_obj.get("title") or postback_obj.get("payload") or ""
+        return NormalizedInboundEvent(
+            platform=platform,
+            external_account_id=account_id,
+            external_user_id=sender_id,
+            external_thread_id=f"{account_id}:{sender_id}",
+            external_message_id=mid,
+            text=text,
+            is_echo=False,
+            timestamp=event_ts,
+            raw_payload=msg_event,
+        )
+
+    return None
+
+
 def parse_meta_webhook_payload(payload: dict[str, Any]) -> list[NormalizedInboundEvent]:
     """Normalize Meta Instagram / Messenger webhook payloads into canonical events.
 
     Handles:
     - Standard `entry[].messaging[]` DM events (text, image, audio/voice note, video)
+    - `entry[].changes[]` DM events (`field == "messages"` / `"messaging_postbacks"`,
+      used by Meta's Dashboard "Send to server" test button and newer IG webhooks)
     - Echo messages (`message.is_echo == True`) used to detect manual human replies
-    - Postbacks (`messaging[].postback`)
+    - Postbacks (`postback`)
     """
     events: list[NormalizedInboundEvent] = []
     obj_type = str(payload.get("object") or "").lower()
@@ -69,78 +161,28 @@ def parse_meta_webhook_payload(payload: dict[str, Any]) -> list[NormalizedInboun
     for entry in payload.get("entry") or []:
         entry_account_id = str(entry.get("id") or "")
         for msg_event in entry.get("messaging") or []:
-            sender_id = str((msg_event.get("sender") or {}).get("id") or "")
-            recipient_id = str((msg_event.get("recipient") or {}).get("id") or "")
-            ts_ms = msg_event.get("timestamp")
-            event_ts: Optional[datetime] = None
-            if isinstance(ts_ms, (int, float)):
-                # Meta sometimes sends seconds or milliseconds
-                seconds = ts_ms / 1000.0 if ts_ms > 10_000_000_000 else float(ts_ms)
-                event_ts = datetime.fromtimestamp(seconds, tz=timezone.utc)
-
-            message_obj = msg_event.get("message")
-            postback_obj = msg_event.get("postback")
-
-            if message_obj:
-                if message_obj.get("is_deleted"):
-                    continue
-                is_echo = bool(message_obj.get("is_echo", False))
-                mid = str(message_obj.get("mid") or "")
-                if not mid:
-                    continue
-
-                text = message_obj.get("text")
-                attachments = message_obj.get("attachments") or []
-                media_type: Optional[str] = None
-                media_url: Optional[str] = None
-                if attachments and isinstance(attachments, list):
-                    first = attachments[0] or {}
-                    media_type = first.get("type")
-                    media_url = (first.get("payload") or {}).get("url")
-
-                # For echoes sent by the business account, sender is the business account
-                # and recipient is the prospect.
-                account_id = entry_account_id or (
-                    sender_id if is_echo else recipient_id
+            if isinstance(msg_event, dict):
+                ev = _normalize_messaging_item(
+                    platform=platform,
+                    entry_account_id=entry_account_id,
+                    msg_event=msg_event,
                 )
-                prospect_id = recipient_id if is_echo else sender_id
-                if not account_id or not prospect_id:
-                    continue
+                if ev is not None:
+                    events.append(ev)
 
-                events.append(
-                    NormalizedInboundEvent(
-                        platform=platform,
-                        external_account_id=account_id,
-                        external_user_id=prospect_id,
-                        external_thread_id=f"{account_id}:{prospect_id}",
-                        external_message_id=mid,
-                        text=text,
-                        media_type=media_type,
-                        media_url=media_url,
-                        is_echo=is_echo,
-                        timestamp=event_ts,
-                        raw_payload=msg_event,
-                    )
+        for change in entry.get("changes") or []:
+            if not isinstance(change, dict):
+                continue
+            field = str(change.get("field") or "").lower()
+            value = change.get("value")
+            if field in {"messages", "messaging_postbacks"} and isinstance(value, dict):
+                ev = _normalize_messaging_item(
+                    platform=platform,
+                    entry_account_id=entry_account_id,
+                    msg_event=value,
                 )
-            elif postback_obj:
-                mid = str(postback_obj.get("mid") or f"pb_{sender_id}_{ts_ms}")
-                account_id = entry_account_id or recipient_id
-                if not account_id or not sender_id:
-                    continue
-                text = postback_obj.get("title") or postback_obj.get("payload") or ""
-                events.append(
-                    NormalizedInboundEvent(
-                        platform=platform,
-                        external_account_id=account_id,
-                        external_user_id=sender_id,
-                        external_thread_id=f"{account_id}:{sender_id}",
-                        external_message_id=mid,
-                        text=text,
-                        is_echo=False,
-                        timestamp=event_ts,
-                        raw_payload=msg_event,
-                    )
-                )
+                if ev is not None:
+                    events.append(ev)
 
     return events
 
