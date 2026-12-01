@@ -30,7 +30,11 @@ async def resolve_active_tenant(
     3. `SALES_AGENT_DEFAULT_TENANT_ID` env setting
     4. Sole active tenant fallback (auto-seeds SwimBuddz Tenant #1 if DB is empty)
     """
-    raw_id = (request.headers.get(TENANT_ID_HEADER) or "").strip()
+    raw_id = (
+        request.headers.get(TENANT_ID_HEADER)
+        or request.query_params.get("tenant_id")
+        or ""
+    ).strip()
     if raw_id:
         try:
             tid = uuid.UUID(raw_id)
@@ -78,12 +82,12 @@ async def resolve_active_tenant(
     tenants = list(
         (
             await db.scalars(
-                select(SalesTenant).where(SalesTenant.is_active.is_(True)).limit(2)
+                select(SalesTenant)
+                .where(SalesTenant.is_active.is_(True))
+                .order_by(SalesTenant.created_at.asc())
             )
         ).all()
     )
-    if len(tenants) == 1:
-        return tenants[0]
     if len(tenants) == 0:
         from services.sales_agent_service.services.seed import (
             ensure_default_swimbuddz_tenant,
@@ -93,13 +97,12 @@ async def resolve_active_tenant(
         await db.commit()
         return tenant
 
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail=(
-            "Multiple tenants exist; specify X-Sales-Agent-Tenant-Id or "
-            "X-Sales-Agent-Tenant-Slug header."
-        ),
-    )
+    # Prefer Tenant #1 (`swimbuddz`) as graceful default when multiple brands exist
+    # and the caller didn't pass an explicit tenant header.
+    for t in tenants:
+        if t.slug == "swimbuddz":
+            return t
+    return tenants[0]
 
 
 async def require_sales_operator(

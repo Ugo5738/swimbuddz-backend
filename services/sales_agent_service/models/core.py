@@ -54,6 +54,19 @@ class SalesTenant(SalesAgentBase):
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
+    # Tenant identity & brand-agnostic configuration (v2 4-layer stack)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False, default="NGN")
+    timezone: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="Africa/Lagos"
+    )
+    brand_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    link_destinations_json: Mapped[dict[str, str]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+    policy_config_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+
     # Tenant tool provider config (strictly HTTP/MCP — never direct DB coupling)
     tool_adapter: Mapped[str] = mapped_column(
         String(64), nullable=False, default="swimbuddz_http"
@@ -580,4 +593,114 @@ class EvalRun(SalesAgentBase):
     )
     completed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+
+
+class KnowledgeDoc(SalesAgentBase):
+    """Per-tenant Knowledge Base source document (Markdown FAQ, policy, or web URL)."""
+
+    __tablename__ = "sa_knowledge_docs"
+    __table_args__ = (Index("ix_sa_kb_doc_tenant_category", "tenant_id", "category"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="general")
+    source_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="markdown"
+    )
+    source_url: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
+    content_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class KnowledgeChunk(SalesAgentBase):
+    """Indexed searchable chunk belonging to a tenant KnowledgeDoc."""
+
+    __tablename__ = "sa_knowledge_chunks"
+    __table_args__ = (Index("ix_sa_kb_chunk_tenant_doc", "tenant_id", "doc_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    doc_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sa_knowledge_docs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    heading: Mapped[Optional[str]] = mapped_column(String(240), nullable=True)
+    content_text: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Portable optional dense embedding vector (works on Postgres JSONB & SQLite JSON)
+    embedding_json: Mapped[Optional[list[float]]] = mapped_column(
+        JSONType, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class McpToolServer(SalesAgentBase):
+    """External Streamable-HTTP MCP server connected to a tenant's tool registry."""
+
+    __tablename__ = "sa_mcp_servers"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", name="uq_sa_mcp_tenant_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sa_tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    server_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    auth_header_name: Mapped[str] = mapped_column(
+        String(80), nullable=False, default="Authorization"
+    )
+    auth_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Empty list means allow all discovered tools; non-empty acts as explicit allowlist
+    allowed_tools_json: Mapped[list[str]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    cached_tools_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )

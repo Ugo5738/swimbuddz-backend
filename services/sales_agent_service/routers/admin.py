@@ -9,7 +9,10 @@ import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from libs.auth.dependencies import require_admin
+from libs.auth.models import AuthUser
 from libs.common.config import get_settings
+from libs.common.datetime_utils import utc_now
 from services.sales_agent_service.app.db import get_sales_agent_db
 from services.sales_agent_service.app.deps import require_sales_operator
 from services.sales_agent_service.evals.runner import run_tenant_eval_suite
@@ -19,6 +22,8 @@ from services.sales_agent_service.models import (
     DraftReply,
     EvalCase,
     EvalRun,
+    KnowledgeDoc,
+    McpToolServer,
     Message,
     SalesOperator,
     SalesTenant,
@@ -34,14 +39,24 @@ from services.sales_agent_service.schemas import (
     EvalCaseCreate,
     EvalCaseOut,
     EvalRunOut,
+    KnowledgeDocCreate,
+    KnowledgeDocOut,
+    KnowledgeDocUpdate,
+    KnowledgeSearchHitOut,
+    KnowledgeSearchRequest,
+    KnowledgeUrlImportRequest,
+    McpServerCreate,
+    McpServerOut,
     MessageOut,
     NormalizedInboundEvent,
     ProspectOut,
     RejectDraftRequest,
+    ResolvedToolOut,
     SimulateTurnRequest,
     SkillOut,
     SkillVersionCreate,
     SkillVersionOut,
+    TenantCreate,
     TenantOut,
     TenantSettingsUpdate,
 )
@@ -51,8 +66,27 @@ from services.sales_agent_service.services.harness import (
     reject_draft,
     resume_conversation_ai,
 )
+from services.sales_agent_service.services.knowledge_base import (
+    create_knowledge_doc,
+    delete_knowledge_doc,
+    ingest_url_into_kb,
+    search_knowledge_base,
+    update_knowledge_doc,
+)
+from services.sales_agent_service.services.mcp_client import (
+    mcp_discover_tools,
+    validate_mcp_server_url,
+)
 from services.sales_agent_service.services.observability import is_langfuse_configured
-from sqlalchemy import select
+from services.sales_agent_service.services.seed import (
+    create_new_brand_tenant,
+    ensure_default_swimbuddz_tenant,
+    ensure_swimbuddz_starter_knowledge,
+)
+from services.sales_agent_service.services.tool_provider import (
+    build_tool_registry_for_tenant,
+)
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/admin", tags=["sales-agent-admin"])
@@ -143,14 +177,76 @@ async def _enrich_draft(db: AsyncSession, draft: DraftReply) -> DraftOut:
     return out
 
 
+# ── Multi-Tenant Switcher & Brand Onboarding ─────────────────────────────────
+
+
+@router.get("/tenants", response_model=list[TenantOut])
+async def list_tenants(
+    _: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> list[TenantOut]:
+    rows = list(
+        (
+            await db.scalars(
+                select(SalesTenant)
+                .where(SalesTenant.is_active.is_(True))
+                .order_by(SalesTenant.created_at.asc())
+            )
+        ).all()
+    )
+    if not rows:
+        t = await ensure_default_swimbuddz_tenant(db)
+        await db.commit()
+        rows = [t]
+    return [_tenant_to_out(r) for r in rows]
+
+
+@router.post("/tenants", response_model=TenantOut)
+async def create_tenant(
+    payload: TenantCreate,
+    current_user: AuthUser = Depends(require_admin),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> TenantOut:
+    """Onboard a new company/brand onto the Sales Agent Harness with starter playbooks."""
+    try:
+        tenant = await create_new_brand_tenant(
+            db,
+            name=payload.name,
+            slug=payload.slug,
+            public_web_url=payload.public_web_url,
+            brand_summary=payload.brand_summary,
+            currency=payload.currency,
+            timezone=payload.timezone,
+            tool_adapter=payload.tool_adapter,
+            alert_emails=payload.alert_emails_json or [current_user.email or ""],
+            link_destinations=payload.link_destinations_json or None,
+            policy_config=payload.policy_config_json or None,
+            created_by=current_user.email or "admin",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await db.commit()
+    await db.refresh(tenant)
+    return _tenant_to_out(tenant)
+
+
 # ── Tenant Settings & Autonomy Dial ──────────────────────────────────────────
 
 
 @router.get("/tenant", response_model=TenantOut)
 async def get_tenant_settings(
     ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
 ) -> TenantOut:
     _, tenant = ctx
+    if tenant.slug == "swimbuddz" and (
+        not tenant.brand_summary
+        or not tenant.policy_config_json
+        or not tenant.link_destinations_json
+    ):
+        await ensure_default_swimbuddz_tenant(db)
+        await db.commit()
+        await db.refresh(tenant)
     return _tenant_to_out(tenant)
 
 
@@ -651,3 +747,283 @@ async def trigger_eval_run(
     operator, tenant = ctx
     run = await run_tenant_eval_suite(db, tenant=tenant, created_by=operator.email)
     return EvalRunOut.model_validate(run)
+
+
+# ── Layer 1: Per-Tenant Knowledge Base (Markdown + URL RAG) ──────────────────
+
+
+@router.get("/knowledge", response_model=list[KnowledgeDocOut])
+async def list_knowledge_docs(
+    category: Optional[str] = Query(default=None),
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> list[KnowledgeDocOut]:
+    _, tenant = ctx
+    if tenant.slug == "swimbuddz":
+        await ensure_swimbuddz_starter_knowledge(db, tenant, compute_embeddings=False)
+        await db.commit()
+    stmt = select(KnowledgeDoc).where(KnowledgeDoc.tenant_id == tenant.id)
+    if category and category.strip() and category != "all":
+        stmt = stmt.where(KnowledgeDoc.category == category.strip().lower())
+    stmt = stmt.order_by(KnowledgeDoc.updated_at.desc())
+    rows = list((await db.scalars(stmt)).all())
+    return [KnowledgeDocOut.model_validate(r) for r in rows]
+
+
+@router.post("/knowledge", response_model=KnowledgeDocOut)
+async def create_knowledge_doc_endpoint(
+    payload: KnowledgeDocCreate,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> KnowledgeDocOut:
+    operator, tenant = ctx
+    doc = await create_knowledge_doc(
+        db,
+        tenant_id=tenant.id,
+        title=payload.title,
+        category=payload.category,
+        content_markdown=payload.content_markdown,
+        source_type="markdown",
+        created_by=operator.email,
+    )
+    await db.commit()
+    await db.refresh(doc)
+    return KnowledgeDocOut.model_validate(doc)
+
+
+@router.post("/knowledge/import-url", response_model=KnowledgeDocOut)
+async def import_knowledge_url_endpoint(
+    payload: KnowledgeUrlImportRequest,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> KnowledgeDocOut:
+    operator, tenant = ctx
+    try:
+        doc = await ingest_url_into_kb(
+            db,
+            tenant_id=tenant.id,
+            url=payload.url,
+            title=payload.title,
+            category=payload.category,
+            created_by=operator.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await db.commit()
+    await db.refresh(doc)
+    return KnowledgeDocOut.model_validate(doc)
+
+
+@router.patch("/knowledge/{doc_id}", response_model=KnowledgeDocOut)
+async def update_knowledge_doc_endpoint(
+    doc_id: uuid.UUID,
+    payload: KnowledgeDocUpdate,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> KnowledgeDocOut:
+    _, tenant = ctx
+    try:
+        doc = await update_knowledge_doc(
+            db,
+            tenant_id=tenant.id,
+            doc_id=doc_id,
+            title=payload.title,
+            category=payload.category,
+            content_markdown=payload.content_markdown,
+            is_active=payload.is_active,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await db.commit()
+    await db.refresh(doc)
+    return KnowledgeDocOut.model_validate(doc)
+
+
+@router.delete("/knowledge/{doc_id}")
+async def delete_knowledge_doc_endpoint(
+    doc_id: uuid.UUID,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> dict[str, bool]:
+    _, tenant = ctx
+    deleted = await delete_knowledge_doc(db, tenant_id=tenant.id, doc_id=doc_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Knowledge document not found.")
+    await db.commit()
+    return {"deleted": True}
+
+
+@router.post("/knowledge/search", response_model=list[KnowledgeSearchHitOut])
+async def search_knowledge_endpoint(
+    payload: KnowledgeSearchRequest,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> list[KnowledgeSearchHitOut]:
+    _, tenant = ctx
+    hits = await search_knowledge_base(
+        db,
+        tenant_id=tenant.id,
+        query=payload.query,
+        category=payload.category,
+        limit=payload.limit,
+    )
+    return [KnowledgeSearchHitOut(**h) for h in hits]
+
+
+# ── Layer 2: Universal MCP Tool Servers & Active Toolbox Inspector ───────────
+
+
+def _mcp_to_out(srv: McpToolServer) -> McpServerOut:
+    return McpServerOut(
+        id=srv.id,
+        tenant_id=srv.tenant_id,
+        name=srv.name,
+        server_url=srv.server_url,
+        auth_header_name=srv.auth_header_name,
+        has_auth_token=bool(srv.auth_token),
+        allowed_tools_json=list(srv.allowed_tools_json or []),
+        cached_tools_json=list(srv.cached_tools_json or []),
+        last_synced_at=srv.last_synced_at,
+        last_error=srv.last_error,
+        is_active=srv.is_active,
+        created_at=srv.created_at,
+        updated_at=srv.updated_at,
+    )
+
+
+@router.get("/tools", response_model=list[ResolvedToolOut])
+async def list_resolved_tools(
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> list[ResolvedToolOut]:
+    """Inspect all tools currently active for this tenant (Built-in + Adapter + MCP)."""
+    _, tenant = ctx
+    registry = await build_tool_registry_for_tenant(db, tenant)
+    await db.commit()
+    return [ResolvedToolOut(**item) for item in registry.list_tool_descriptors()]
+
+
+@router.get("/mcp-servers", response_model=list[McpServerOut])
+async def list_mcp_servers(
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> list[McpServerOut]:
+    _, tenant = ctx
+    rows = list(
+        (
+            await db.scalars(
+                select(McpToolServer)
+                .where(McpToolServer.tenant_id == tenant.id)
+                .order_by(McpToolServer.created_at.asc())
+            )
+        ).all()
+    )
+    return [_mcp_to_out(r) for r in rows]
+
+
+@router.post("/mcp-servers", response_model=McpServerOut)
+async def upsert_mcp_server(
+    payload: McpServerCreate,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> McpServerOut:
+    """Register (or update) a Streamable-HTTP MCP server and discover its tools."""
+    _, tenant = ctx
+    try:
+        clean_url = validate_mcp_server_url(payload.server_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    existing = await db.scalar(
+        select(McpToolServer).where(
+            McpToolServer.tenant_id == tenant.id,
+            McpToolServer.name == payload.name.strip(),
+        )
+    )
+    if existing is None:
+        srv = McpToolServer(
+            tenant_id=tenant.id,
+            name=payload.name.strip(),
+            server_url=clean_url,
+            auth_header_name=(payload.auth_header_name or "Authorization").strip(),
+            auth_token=payload.auth_token,
+            allowed_tools_json=list(payload.allowed_tools_json or []),
+            is_active=payload.is_active,
+        )
+        db.add(srv)
+    else:
+        srv = existing
+        srv.server_url = clean_url
+        srv.auth_header_name = (payload.auth_header_name or "Authorization").strip()
+        if payload.auth_token:
+            srv.auth_token = payload.auth_token
+        srv.allowed_tools_json = list(payload.allowed_tools_json or [])
+        srv.is_active = payload.is_active
+
+    try:
+        discovered = await mcp_discover_tools(
+            server_url=srv.server_url,
+            auth_header_name=srv.auth_header_name,
+            auth_token=srv.auth_token,
+            allowed_tools=list(srv.allowed_tools_json or []),
+        )
+        srv.cached_tools_json = discovered
+        srv.last_synced_at = utc_now()
+        srv.last_error = None
+    except Exception as exc:
+        srv.last_error = str(exc)[:500]
+
+    await db.commit()
+    await db.refresh(srv)
+    return _mcp_to_out(srv)
+
+
+@router.post("/mcp-servers/{server_id}/sync", response_model=McpServerOut)
+async def sync_mcp_server_tools(
+    server_id: uuid.UUID,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> McpServerOut:
+    """Re-run MCP `tools/list` discovery against a connected server."""
+    _, tenant = ctx
+    srv = await db.scalar(
+        select(McpToolServer).where(
+            McpToolServer.id == server_id, McpToolServer.tenant_id == tenant.id
+        )
+    )
+    if srv is None:
+        raise HTTPException(status_code=404, detail="MCP server not found.")
+    try:
+        discovered = await mcp_discover_tools(
+            server_url=srv.server_url,
+            auth_header_name=srv.auth_header_name,
+            auth_token=srv.auth_token,
+            allowed_tools=list(srv.allowed_tools_json or []),
+        )
+        srv.cached_tools_json = discovered
+        srv.last_synced_at = utc_now()
+        srv.last_error = None
+    except Exception as exc:
+        srv.last_error = str(exc)[:500]
+    await db.commit()
+    await db.refresh(srv)
+    return _mcp_to_out(srv)
+
+
+@router.delete("/mcp-servers/{server_id}")
+async def delete_mcp_server(
+    server_id: uuid.UUID,
+    ctx: tuple[SalesOperator, SalesTenant] = Depends(require_sales_operator),
+    db: AsyncSession = Depends(get_sales_agent_db),
+) -> dict[str, bool]:
+    _, tenant = ctx
+    srv = await db.scalar(
+        select(McpToolServer).where(
+            McpToolServer.id == server_id, McpToolServer.tenant_id == tenant.id
+        )
+    )
+    if srv is None:
+        raise HTTPException(status_code=404, detail="MCP server not found.")
+    await db.execute(delete(McpToolServer).where(McpToolServer.id == srv.id))
+    await db.commit()
+    return {"deleted": True}
