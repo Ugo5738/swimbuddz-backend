@@ -79,10 +79,19 @@ async def receive_meta_webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
 
     events = parse_meta_webhook_payload(payload)
+    entries = payload.get("entry") or []
     results = []
     for event in events:
         outcome = await ingest_normalized_event(db, event)
         results.append(outcome)
+
+    logger.info(
+        "Meta webhook processed: object=%s entries=%d parsed_events=%d statuses=%s",
+        payload.get("object"),
+        len(entries),
+        len(events),
+        [r.get("status") for r in results],
+    )
 
     return {
         "received": True,
