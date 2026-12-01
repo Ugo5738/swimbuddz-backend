@@ -2322,6 +2322,7 @@ The Sales Copilot reads `GET /api/v1/academy/cohorts/enrollable` through the ten
 - `GET /api/v1/sales-agent/admin/channels` & `POST /api/v1/sales-agent/admin/channels` (admin): list and upsert connected Instagram/WhatsApp/Simulator channel accounts.
 - `GET /api/v1/sales-agent/admin/drafts` (admin): list pending/approved/edited/rejected drafts enriched with prospect facts, policy flags, and Langfuse trace IDs.
 - `GET /api/v1/sales-agent/admin/conversations/{conversation_id}` (admin): full thread history, prospect memory, and draft timeline.
+- `POST /api/v1/sales-agent/admin/conversations/{conversation_id}/resume` (admin): clear an active human-takeover AI pause on the thread and re-enqueue any pending inbound messages.
 - `POST /api/v1/sales-agent/admin/drafts/{draft_id}/approve` (admin): approve (or edit-and-approve with optional `owner_edit_reason` and `promote_to_eval`), dispatch via Meta Send API, score Langfuse trace, and emit n8n event.
 - `POST /api/v1/sales-agent/admin/drafts/{draft_id}/reject` (admin): reject draft without sending (with optional `pause_ai_minutes` takeover pause).
 - `POST /api/v1/sales-agent/admin/simulate` (admin): run an end-to-end simulated prospect turn without waiting for live Meta traffic.
