@@ -14,6 +14,7 @@ Owns the end-to-end turn lifecycle:
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -40,6 +41,9 @@ from services.sales_agent_service.services.debouncer import (
     is_latest_burst_generation,
     release_conversation_lock,
 )
+from services.sales_agent_service.services.few_shot import (
+    retrieve_dynamic_few_shot_examples,
+)
 from services.sales_agent_service.services.meta_client import (
     extract_meta_message_fingerprint,
     fetch_instagram_user_profile,
@@ -64,7 +68,7 @@ from services.sales_agent_service.services.runner import (
     infer_candidate_intents,
 )
 from services.sales_agent_service.services.tool_provider import (
-    get_tool_provider_for_tenant,
+    build_tool_registry_for_tenant,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -200,18 +204,31 @@ async def _load_selected_skills(
     db: AsyncSession,
     tenant_id: uuid.UUID,
     candidate_intents: list[str],
+    inbound_text: str = "",
 ) -> list[ActiveSkillSnippet]:
-    """Progressive skill disclosure: load `always_include` + intent-matched active versions."""
+    """Progressive brand-agnostic skill disclosure: `always_include` + intent/token matches."""
     skills = list(
         (await db.scalars(select(Skill).where(Skill.tenant_id == tenant_id))).all()
     )
     selected_ids: list[tuple[Skill, uuid.UUID]] = []
     intent_set = set(candidate_intents)
+    msg_tokens = {
+        t for t in re.findall(r"[a-z0-9]+", (inbound_text or "").lower()) if len(t) > 2
+    }
     for skill in skills:
         if not skill.active_version_id:
             continue
         triggers = set(skill.trigger_intents_json or [])
-        if skill.always_include or bool(triggers & intent_set):
+        skill_meta_tokens = {
+            t
+            for t in re.findall(
+                r"[a-z0-9]+",
+                f"{skill.slug} {skill.title} {skill.description or ''}".lower(),
+            )
+            if len(t) > 2
+        }
+        token_hit = bool(msg_tokens and (msg_tokens & skill_meta_tokens))
+        if skill.always_include or bool(triggers & intent_set) or token_hit:
             selected_ids.append((skill, skill.active_version_id))
 
     if not selected_ids:
@@ -578,7 +595,16 @@ async def process_conversation_turn(
         await _hydrate_prospect_profile_if_missing(conv.channel_account, prospect)
         facts = dict(prospect.facts_json or {})
         candidate_intents = infer_candidate_intents(combined_text, facts)
-        active_skills = await _load_selected_skills(db, tenant.id, candidate_intents)
+        active_skills = await _load_selected_skills(
+            db, tenant.id, candidate_intents, inbound_text=combined_text
+        )
+        few_shot_examples = await retrieve_dynamic_few_shot_examples(
+            db,
+            tenant_id=tenant.id,
+            inbound_text=combined_text,
+            candidate_intents=candidate_intents,
+            limit=3,
+        )
 
         ctx = TurnContext(
             tenant_slug=tenant.slug,
@@ -591,14 +617,13 @@ async def process_conversation_turn(
             inbound_text=combined_text,
             inbound_media_type=last_media_type,
             skills=active_skills,
+            brand_summary=tenant.brand_summary,
+            currency=tenant.currency or "NGN",
+            timezone=tenant.timezone or "Africa/Lagos",
+            few_shot_examples=few_shot_examples,
         )
 
-        tool_provider = get_tool_provider_for_tenant(
-            tenant_slug=tenant.slug,
-            tool_adapter=tenant.tool_adapter,
-            tool_base_url=tenant.tool_base_url,
-            public_web_url=tenant.public_web_url,
-        )
+        tool_provider = await build_tool_registry_for_tenant(db, tenant)
         active_runner = runner or LiteLLMAgentRunner()
         proposal = await active_runner.run_turn(ctx, tool_provider)
         if conv.channel_account.platform in {"instagram", "simulator"}:
@@ -616,7 +641,7 @@ async def process_conversation_turn(
             elif prospect.stage == "new":
                 prospect.stage = "qualifying"
 
-        # Deterministic Policy Gate
+        # Deterministic Policy Gate (tenant-configurable)
         policy = evaluate_policy_gate(
             proposed_text=proposal.proposed_text,
             inbound_text=combined_text,
@@ -630,6 +655,8 @@ async def process_conversation_turn(
             auto_send_min_confidence=float(tenant.auto_send_min_confidence),
             escalation_requested=proposal.escalation_requested,
             window_expires_at=conv.window_expires_at,
+            policy_config=dict(tenant.policy_config_json or {}),
+            currency=tenant.currency or "NGN",
         )
 
         skills_used_meta = [

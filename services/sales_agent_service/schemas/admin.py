@@ -14,6 +14,11 @@ class TenantOut(BaseModel):
     slug: str
     name: str
     is_active: bool
+    currency: str = "NGN"
+    timezone: str = "Africa/Lagos"
+    brand_summary: Optional[str] = None
+    link_destinations_json: dict[str, str] = Field(default_factory=dict)
+    policy_config_json: dict[str, Any] = Field(default_factory=dict)
     tool_adapter: str
     tool_base_url: str
     public_web_url: str
@@ -37,7 +42,31 @@ class TenantOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class TenantCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=160)
+    slug: str = Field(min_length=2, max_length=80)
+    public_web_url: str = Field(default="https://example.com", max_length=500)
+    brand_summary: Optional[str] = None
+    currency: str = Field(default="NGN", max_length=16)
+    timezone: str = Field(default="Africa/Lagos", max_length=64)
+    tool_adapter: str = Field(
+        default="mcp_only", pattern="^(mcp_only|knowledge_only|swimbuddz_http)$"
+    )
+    alert_emails_json: list[str] = Field(default_factory=list)
+    link_destinations_json: dict[str, str] = Field(default_factory=dict)
+    policy_config_json: dict[str, Any] = Field(default_factory=dict)
+
+
 class TenantSettingsUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=160)
+    currency: Optional[str] = Field(default=None, max_length=16)
+    timezone: Optional[str] = Field(default=None, max_length=64)
+    brand_summary: Optional[str] = None
+    link_destinations_json: Optional[dict[str, str]] = None
+    policy_config_json: Optional[dict[str, Any]] = None
+    tool_adapter: Optional[str] = Field(
+        default=None, pattern="^(mcp_only|knowledge_only|swimbuddz_http)$"
+    )
     autonomy_mode: Optional[str] = Field(
         default=None, pattern="^(copilot|selective_auto)$"
     )
@@ -250,3 +279,94 @@ class EvalRunOut(BaseModel):
     completed_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
+
+
+# ── Knowledge Base (Layer 1) ─────────────────────────────────────────────────
+
+
+class KnowledgeDocCreate(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    category: str = Field(default="general", max_length=64)
+    content_markdown: str = Field(min_length=10)
+
+
+class KnowledgeDocUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=2, max_length=200)
+    category: Optional[str] = Field(default=None, max_length=64)
+    content_markdown: Optional[str] = Field(default=None, min_length=10)
+    is_active: Optional[bool] = None
+
+
+class KnowledgeUrlImportRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=1000)
+    title: Optional[str] = Field(default=None, max_length=200)
+    category: str = Field(default="website", max_length=64)
+
+
+class KnowledgeDocOut(BaseModel):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    title: str
+    category: str
+    source_type: str
+    source_url: Optional[str] = None
+    content_markdown: str
+    chunk_count: int
+    is_active: bool
+    created_by: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class KnowledgeSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    category: Optional[str] = None
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class KnowledgeSearchHitOut(BaseModel):
+    doc_id: str
+    title: str
+    category: str
+    heading: Optional[str] = None
+    source_url: Optional[str] = None
+    excerpt: str
+    score: float
+
+
+# ── Universal MCP Tool Servers (Layer 2) ─────────────────────────────────────
+
+
+class McpServerCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    server_url: str = Field(min_length=8, max_length=1000)
+    auth_header_name: str = Field(default="Authorization", max_length=80)
+    auth_token: Optional[str] = None
+    allowed_tools_json: list[str] = Field(default_factory=list)
+    is_active: bool = True
+
+
+class McpServerOut(BaseModel):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    name: str
+    server_url: str
+    auth_header_name: str
+    has_auth_token: bool = False
+    allowed_tools_json: list[str] = Field(default_factory=list)
+    cached_tools_json: list[dict[str, Any]] = Field(default_factory=list)
+    last_synced_at: Optional[datetime] = None
+    last_error: Optional[str] = None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ResolvedToolOut(BaseModel):
+    name: str
+    description: str
+    source: str
+    server_name: Optional[str] = None
+    parameters: dict[str, Any] = Field(default_factory=dict)

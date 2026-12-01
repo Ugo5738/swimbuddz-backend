@@ -56,6 +56,8 @@ def create_app() -> FastAPI:
             "X-Guest-Pass-Token",
             "X-Guest-Booking-Token",
             "X-Guest-Invite-Token",
+            "X-Sales-Agent-Tenant-Id",
+            "X-Sales-Agent-Tenant-Slug",
         ],
         expose_headers=[
             "Server-Timing",

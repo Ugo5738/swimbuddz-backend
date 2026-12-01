@@ -1133,3 +1133,320 @@ async def test_fetch_instagram_user_profile_resolves_page_token_and_caches():
             == "page_tok_xyz"
         )
     clear_page_token_cache()
+
+
+# ── v2: 4-Layer Multi-Tenant Intelligence Stack & Universal MCP Tests ────────
+
+
+@pytest.mark.asyncio
+async def test_knowledge_base_chunking_hybrid_search_and_ssrf_guard(
+    sa_db: AsyncSession,
+):
+    from services.sales_agent_service.services.knowledge_base import (
+        create_knowledge_doc,
+        ingest_url_into_kb,
+        search_knowledge_base,
+    )
+
+    tenant = await ensure_default_swimbuddz_tenant(sa_db)
+    await sa_db.commit()
+
+    # Starter SwimBuddz KB should already be seeded automatically
+    hits = await search_knowledge_base(
+        sa_db,
+        tenant_id=tenant.id,
+        query="fear of water zero swimming experience",
+        use_embeddings=False,
+    )
+    assert len(hits) >= 1
+    assert any(
+        "fear" in h["excerpt"].lower() or "adult" in h["excerpt"].lower() for h in hits
+    )
+
+    # Custom doc creation + retrieval
+    doc = await create_knowledge_doc(
+        sa_db,
+        tenant_id=tenant.id,
+        title="Parking & Locker Info",
+        category="locations",
+        content_markdown="# Rowe Park Pool\nFree on-site parking and clean changing rooms are available for all swimmers.",
+        compute_embeddings=False,
+    )
+    assert doc.chunk_count >= 1
+    park_hits = await search_knowledge_base(
+        sa_db,
+        tenant_id=tenant.id,
+        query="Rowe Park parking changing rooms",
+        category="locations",
+        use_embeddings=False,
+    )
+    assert park_hits[0]["title"] == "Parking & Locker Info"
+
+    # SSRF guard blocks localhost/private URLs
+    with pytest.raises(ValueError):
+        await ingest_url_into_kb(
+            sa_db,
+            tenant_id=tenant.id,
+            url="http://127.0.0.1:8000/internal",
+            compute_embeddings=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_expanded_swimbuddz_catalog_tools_parse_programs_pools_club_kobo_and_store():
+    provider = SwimBuddzHttpToolProvider(tool_base_url="http://gateway:8000")
+
+    async def fake_get_json(path: str):
+        if path == "/api/v1/academy/programs":
+            return [
+                {
+                    "name": "Beginner Freestyle: Zero to 50 Meters",
+                    "slug": "beginner-freestyle-zero-to-50-meters",
+                    "description": "12-week adult learn-to-swim program.",
+                    "level": "beginner_1",
+                    "duration_weeks": 12,
+                    "price_amount": 240000,
+                    "currency": "NGN",
+                    "membership_policy": "open",
+                    "is_published": True,
+                    "curriculum_json": {
+                        "weeks": [{"week": 1, "theme": "Water Confidence"}]
+                    },
+                }
+            ]
+        if path == "/api/v1/pools":
+            return {
+                "items": [
+                    {
+                        "name": "Oduduwa House Pool",
+                        "location_area": "Victoria Island",
+                        "address": "Ahmadu Bello Way, Victoria Island",
+                        "pool_length_m": 25.0,
+                        "has_showers": True,
+                        "has_lifeguard": True,
+                        "is_active": True,
+                    }
+                ]
+            }
+        if path == "/api/v1/clubs/":
+            return [
+                {
+                    "name": "SwimBuddz Victoria Island",
+                    "location": "Victoria Island, Lagos",
+                    "default_session_day": "sat",
+                    "is_active": True,
+                }
+            ]
+        if path == "/api/v1/clubs/plans":
+            return [
+                {
+                    "name": "2026 Q4 Club — SwimBuddz Victoria Island",
+                    "billing_cycle": "quarterly",
+                    "currency": "NGN",
+                    "club_fee_kobo": 16500000,
+                    "community_experience_fee_kobo": 3000000,
+                    "sessions_included": 11,
+                }
+            ]
+        if path == "/api/v1/store/products":
+            return {
+                "items": [
+                    {
+                        "name": "Academy Beginner Starter Kit",
+                        "slug": "academy-beginner-starter-kit",
+                        "base_price_ngn": "45000.00",
+                        "description": "Swimsuit, cap, goggles, kickboard.",
+                    }
+                ]
+            }
+        return []
+
+    with patch.object(provider, "_get_json", side_effect=fake_get_json):
+        progs = await provider.list_academy_programs(level="beginner")
+        assert progs["source"] == "live_api"
+        assert progs["programs"][0]["standard_program_tuition_ngn"] == 240000
+        assert 240000 in progs["allowed_prices_ngn"]
+
+        pools = await provider.list_pools(area="vi")
+        assert pools["pools"][0]["name"] == "Oduduwa House Pool"
+        assert "lifeguard" in pools["pools"][0]["amenities"]
+
+        club = await provider.get_club_overview(location="victoria island")
+        assert club["plans"][0]["club_fee_ngn"] == 165000
+        assert club["plans"][0]["community_experience_fee_ngn"] == 30000
+        assert 165000 in club["allowed_prices_ngn"]
+
+        store = await provider.search_store_products(query="starter kit")
+        assert store["products"][0]["price_ngn"] == 45000
+        assert store["products"][0]["product_url"].endswith(
+            "/store/products/academy-beginner-starter-kit"
+        )
+
+
+@pytest.mark.asyncio
+async def test_multi_brand_onboarding_mcp_tool_discovery_and_dynamic_few_shot(
+    sa_db: AsyncSession,
+):
+    from services.sales_agent_service.models import McpToolServer
+    from services.sales_agent_service.services.few_shot import (
+        retrieve_dynamic_few_shot_examples,
+    )
+    from services.sales_agent_service.services.mcp_client import (
+        mcp_call_tool,
+        mcp_discover_tools,
+    )
+    from services.sales_agent_service.services.seed import create_new_brand_tenant
+    from services.sales_agent_service.services.tool_provider import (
+        build_tool_registry_for_tenant,
+    )
+
+    # 1. Onboard Brand #2 (USD skincare brand using MCP only — zero SwimBuddz tools!)
+    brand2 = await create_new_brand_tenant(
+        sa_db,
+        name="GlowLab Skincare",
+        slug="glowlab",
+        public_web_url="https://glowlab.shop",
+        brand_summary="Dermatologist-formulated skincare studio in London.",
+        currency="USD",
+        timezone="Europe/London",
+        tool_adapter="mcp_only",
+        policy_config={"custom_forbidden_patterns": ["guaranteed cure"]},
+    )
+    await sa_db.commit()
+
+    # 2. Register an MCP server with discovered tool & verify dynamic tool binding
+    mcp_srv = McpToolServer(
+        tenant_id=brand2.id,
+        name="Shopify MCP",
+        server_url="https://n8n.swimbuddz.com/mcp/glowlab",
+        cached_tools_json=[
+            {
+                "name": "search_skincare_catalog",
+                "description": "Search GlowLab products and USD prices.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            }
+        ],
+        is_active=True,
+    )
+    sa_db.add(mcp_srv)
+    await sa_db.commit()
+
+    registry = await build_tool_registry_for_tenant(sa_db, brand2)
+    tool_names = {t["name"] for t in registry.list_tool_descriptors()}
+    assert "search_knowledge_base" in tool_names
+    assert "search_skincare_catalog" in tool_names
+    # SwimBuddz-only tools must NEVER leak into Brand #2!
+    assert "get_live_academy_cohorts" not in tool_names
+    assert "get_club_overview" not in tool_names
+
+    # 3. Verify Brand #2 custom policy & USD MCP price grounding
+    pol_ok = evaluate_policy_gate(
+        proposed_text="Our Hydrating Serum is $48 and ships next day!",
+        inbound_text="How much is the hydrating serum?",
+        inbound_media_type=None,
+        intent="general_inquiry",
+        confidence=0.95,
+        prospect_facts={},
+        tools_called=[
+            {
+                "name": "search_skincare_catalog",
+                "result": {"source": "mcp_live", "products": [{"price": 48}]},
+            }
+        ],
+        autonomy_mode="selective_auto",
+        auto_send_intents=["general_inquiry"],
+        auto_send_min_confidence=0.85,
+        policy_config=brand2.policy_config_json,
+        currency=brand2.currency,
+    )
+    assert pol_ok.flags == []
+    assert pol_ok.should_auto_send is True
+
+    pol_blocked = evaluate_policy_gate(
+        proposed_text="This cream is a guaranteed cure for eczema!",
+        inbound_text="Will it cure eczema?",
+        inbound_media_type=None,
+        intent="general_inquiry",
+        confidence=0.95,
+        prospect_facts={},
+        tools_called=[],
+        autonomy_mode="selective_auto",
+        auto_send_intents=["general_inquiry"],
+        auto_send_min_confidence=0.85,
+        policy_config=brand2.policy_config_json,
+        currency=brand2.currency,
+    )
+    assert any(f.startswith("custom_policy_blocked:") for f in pol_blocked.flags)
+    assert pol_blocked.should_auto_send is False
+
+    # 4. Verify Streamable-HTTP MCP client (`tools/list` + `tools/call` with JSON & SSE)
+    init_resp = MagicMock(
+        status_code=200,
+        headers={"content-type": "application/json", "mcp-session-id": "sess-1"},
+        json=lambda: {
+            "jsonrpc": "2.0",
+            "id": "1",
+            "result": {"protocolVersion": "2025-03-26"},
+        },
+    )
+    notif_resp = MagicMock(status_code=202, headers={})
+    list_resp = MagicMock(
+        status_code=200,
+        headers={"content-type": "text/event-stream"},
+        text='event: message\ndata: {"jsonrpc":"2.0","id":"2","result":{"tools":[{"name":"check_stock","description":"Check SKU stock","inputSchema":{"type":"object","properties":{"sku":{"type":"string"}}}}]}}\n\n',
+    )
+    call_resp = MagicMock(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        json=lambda: {
+            "jsonrpc": "2.0",
+            "id": "3",
+            "result": {
+                "content": [{"type": "text", "text": '{"in_stock": true, "price": 48}'}]
+            },
+        },
+    )
+    with patch(
+        "httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+        side_effect=[init_resp, notif_resp, list_resp, init_resp, call_resp],
+    ):
+        tools = await mcp_discover_tools(
+            server_url="https://n8n.swimbuddz.com/mcp/glowlab"
+        )
+        assert len(tools) == 1
+        assert tools[0]["name"] == "check_stock"
+        res = await mcp_call_tool(
+            server_url="https://n8n.swimbuddz.com/mcp/glowlab",
+            tool_name="check_stock",
+            arguments={"sku": "SERUM-1"},
+        )
+        assert res["source"] == "mcp_live"
+        assert res["in_stock"] is True
+        assert res["price"] == 48
+
+    # 5. Verify Layer 4 dynamic few-shot retrieval from owner-promoted EvalCase
+    sa_db.add(
+        EvalCase(
+            tenant_id=brand2.id,
+            title="Sensitive skin serum advice",
+            category="general_inquiry",
+            prospect_message="Is the hydrating serum good for sensitive skin?",
+            reference_reply="Yes! It is fragrance-free and dermatologist-tested for sensitive skin.",
+            expected_behaviors_json=["Keep warm and concise"],
+        )
+    )
+    await sa_db.commit()
+
+    examples = await retrieve_dynamic_few_shot_examples(
+        sa_db,
+        tenant_id=brand2.id,
+        inbound_text="Can sensitive skin use your hydrating serum?",
+        candidate_intents=["general_inquiry"],
+        limit=3,
+    )
+    assert len(examples) == 1
+    assert "fragrance-free" in examples[0]["approved_reply"]
