@@ -1450,3 +1450,63 @@ async def test_multi_brand_onboarding_mcp_tool_discovery_and_dynamic_few_shot(
     )
     assert len(examples) == 1
     assert "fragrance-free" in examples[0]["approved_reply"]
+
+
+@pytest.mark.asyncio
+async def test_instagram_dm_auto_splits_over_1000_chars_and_surfaces_meta_error():
+    from services.sales_agent_service.services.meta_client import (
+        send_instagram_dm,
+        split_instagram_messages,
+    )
+
+    long_reply = (
+        "Here is a full breakdown of SwimBuddz programmes across Lagos.\n\n"
+        + ("Beginner Freestyle runs 12 weeks with small 4-6 swimmer groups. " * 12)
+        + "\n\n"
+        + (
+            "We also have partner pools in VI, Yaba, and Festac with showers and parking. "
+            * 10
+        )
+    )
+    assert len(long_reply) > 1000
+    parts = split_instagram_messages(long_reply, max_len=950)
+    assert len(parts) >= 2
+    assert all(len(p) <= 950 for p in parts)
+
+    ok_resps = [
+        MagicMock(
+            status_code=200,
+            content=b'{"message_id":"m1"}',
+            json=lambda: {"message_id": "m1"},
+        ),
+        MagicMock(
+            status_code=200,
+            content=b'{"message_id":"m2"}',
+            json=lambda: {"message_id": "m2"},
+        ),
+    ]
+    with patch(
+        "httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=ok_resps
+    ) as mock_post:
+        res = await send_instagram_dm(
+            recipient_id="4723792261100538",
+            text=long_reply,
+            access_token="tok",
+            account_id="17841473496646479",
+        )
+        assert mock_post.await_count == len(parts)
+        assert res["message_ids"] == ["m1", "m2"]
+
+    err_resp = MagicMock(
+        status_code=400,
+        text='{"error":{"message":"(#100) Example Meta error"}}',
+        json=lambda: {"error": {"message": "(#100) Example Meta error"}},
+    )
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=err_resp):
+        with pytest.raises(RuntimeError, match="Example Meta error"):
+            await send_instagram_dm(
+                recipient_id="4723792261100538",
+                text="Short reply",
+                access_token="tok",
+                account_id="17841473496646479",
+            )

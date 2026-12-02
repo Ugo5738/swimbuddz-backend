@@ -253,6 +253,36 @@ def parse_meta_webhook_payload(payload: dict[str, Any]) -> list[NormalizedInboun
     return events
 
 
+def split_instagram_messages(text: str, *, max_len: int = 950) -> list[str]:
+    """Split plain-text Instagram replies cleanly under Meta's 1,000-character DM limit."""
+    cleaned = plain_instagram_text(text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_len:
+        return [cleaned]
+
+    chunks: list[str] = []
+    remaining = cleaned
+    while len(remaining) > max_len:
+        window = remaining[:max_len]
+        split_at = -1
+        # Prefer paragraph break -> newline -> sentence end -> space
+        for sep in ("\n\n", "\n", ". ", "? ", "! ", " "):
+            idx = window.rfind(sep)
+            if idx >= max_len // 3:
+                split_at = idx + (len(sep) if sep in {". ", "? ", "! "} else 0)
+                break
+        if split_at <= 0:
+            split_at = max_len
+        part = remaining[:split_at].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 async def send_instagram_dm(
     *,
     recipient_id: str,
@@ -262,30 +292,58 @@ async def send_instagram_dm(
     api_host: str = "graph.facebook.com",
     api_version: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Send an Instagram DM reply via Meta's Graph API Send endpoint."""
+    """Send an Instagram DM reply via Meta's Graph API Send endpoint.
+
+    Automatically splits messages exceeding Meta's 1,000-character hard limit
+    into consecutive bubbles (<= 950 chars each) and surfaces Meta's exact
+    error message if dispatch fails.
+    """
     settings = get_settings()
     version = api_version or getattr(settings, "META_GRAPH_API_VERSION", "v21.0")
     host = (api_host or "graph.facebook.com").strip().rstrip("/")
     url = f"https://{host}/{version}/{account_id}/messages"
-    payload = {
-        "recipient": {"id": recipient_id},
-        "message": {"text": plain_instagram_text(text)},
-    }
+    parts = split_instagram_messages(text, max_len=950)
+    if not parts:
+        raise ValueError("Instagram DM text cannot be empty.")
+
+    sent_ids: list[str] = []
+    last_body: dict[str, Any] = {}
     async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
-        if resp.status_code >= 400:
-            logger.error(
-                "Meta IG send failed (%s): %s", resp.status_code, resp.text[:400]
+        for part in parts:
+            payload = {
+                "recipient": {"id": recipient_id},
+                "message": {"text": part},
+            }
+            resp = await client.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
             )
-            resp.raise_for_status()
-        return resp.json()
+            if resp.status_code >= 400:
+                meta_msg = resp.text[:400]
+                try:
+                    err_obj = (resp.json() or {}).get("error") or {}
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        meta_msg = str(err_obj["message"])
+                except Exception:
+                    pass
+                logger.error("Meta IG send failed (%s): %s", resp.status_code, meta_msg)
+                raise RuntimeError(
+                    f"Meta IG send failed ({resp.status_code}): {meta_msg}"
+                )
+            body = resp.json() if resp.content else {}
+            if isinstance(body, dict):
+                last_body = body
+                if body.get("message_id"):
+                    sent_ids.append(str(body["message_id"]))
+
+    if sent_ids:
+        last_body["message_id"] = sent_ids[-1]
+        last_body["message_ids"] = sent_ids
+    return last_body
 
 
 async def resolve_page_access_token_for_ig_account(
