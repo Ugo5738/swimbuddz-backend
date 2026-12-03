@@ -22,6 +22,7 @@ from services.academy_service.models import (
 from services.academy_service.services.installments import (
     apply_member_payment_across_installments,
     build_schedule,
+    enrollment_cutoff_floor,
     installment_count,
     installment_access_cutoff,
     mark_overdue_installments,
@@ -54,6 +55,7 @@ class FakeEnrollment:
     total_installments: int = 0
     dropped_at: Optional[datetime] = None
     paid_at: Optional[datetime] = None
+    enrolled_at: Optional[datetime] = None
 
 
 class TestInstallmentCount:
@@ -652,3 +654,150 @@ def test_drop_out_review_repays_oldest_miss_before_future_installments():
     assert enrollment.status == EnrollmentStatus.ENROLLED
     assert enrollment.missed_installments_count == 1
     assert enrollment.access_suspended is True
+
+
+class TestCrossMonthEnrollmentGraceFloor:
+    """ADR-007 Dec 2026: Monday anchors crossing into the prior month must not expire immediately."""
+
+    def test_dec_2_enrollment_does_not_mark_installment_missed_on_enrollment_day(self):
+        # Enrolling Wed Dec 2 anchors installment #1 to Mon Nov 30 (previous month).
+        # Without the floor, installment_access_cutoff(Nov 30) is Dec 2 00:00 WAT,
+        # marking installment #1 MISSED at the exact instant of enrollment.
+        cohort_start = datetime(2026, 10, 21, 10, 0, tzinfo=timezone.utc)
+        enrolled_at = datetime(2026, 12, 2, 19, 38, tzinfo=timezone.utc)
+        schedule = build_schedule(
+            total_fee=12_500_000,
+            duration_weeks=12,
+            cohort_start=cohort_start,
+            enrolled_at=enrolled_at,
+            count_override=3,
+            deposit_override=4_500_000,
+        )
+        installments = [
+            FakeInstallment(
+                installment_number=item["installment_number"],
+                amount=item["amount"],
+                due_at=item["due_at"],
+            )
+            for item in schedule
+        ]
+        enrollment = FakeEnrollment(
+            status=EnrollmentStatus.PENDING_APPROVAL,
+            enrolled_at=enrolled_at,
+        )
+        floor = enrollment_cutoff_floor(
+            cohort_start=cohort_start,
+            enrolled_at=enrolled_at,
+        )
+
+        # Immediately at enrollment (Dec 2) and through Jan 1 23:59 WAT: still PENDING.
+        assert (
+            mark_overdue_installments(installments, now=enrolled_at, min_anchor=floor)
+            == 0
+        )
+        sync_enrollment_installment_state(
+            enrollment=enrollment,
+            installments=installments,
+            duration_weeks=12,
+            cohort_start=cohort_start,
+            cohort_requires_approval=False,
+            now=enrolled_at,
+        )
+        assert all(i.status == InstallmentStatus.PENDING for i in installments)
+        assert enrollment.access_suspended is False
+        assert enrollment.missed_installments_count == 0
+
+        # Still in grace on Jan 1 23:59 WAT (22:59 UTC).
+        just_before_cutoff = datetime(2027, 1, 1, 22, 59, tzinfo=timezone.utc)
+        assert (
+            mark_overdue_installments(
+                installments, now=just_before_cutoff, min_anchor=floor
+            )
+            == 0
+        )
+
+        # Transitions to MISSED at Jan 2 00:00 WAT (Jan 1 23:00 UTC).
+        at_cutoff = datetime(2027, 1, 1, 23, 0, tzinfo=timezone.utc)
+        assert (
+            installment_access_cutoff(installments[0].due_at, min_anchor=floor)
+            == at_cutoff
+        )
+        assert (
+            mark_overdue_installments(installments, now=at_cutoff, min_anchor=floor)
+            >= 1
+        )
+        assert installments[0].status == InstallmentStatus.MISSED
+
+    def test_early_enrollee_for_dec_5_cohort_not_suspended_before_cohort_starts(self):
+        # Cohort starts Sat Dec 5 → Monday anchor is Nov 30.
+        # Early enrollee on Nov 15 must NOT have installment #1 expire on Dec 2
+        # before Week 1 has even begun.
+        cohort_start = datetime(2026, 12, 5, 7, 0, tzinfo=timezone.utc)
+        enrolled_at = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+        schedule = build_schedule(
+            total_fee=15_000_000,
+            duration_weeks=12,
+            cohort_start=cohort_start,
+            enrolled_at=enrolled_at,
+        )
+        installments = [
+            FakeInstallment(
+                installment_number=item["installment_number"],
+                amount=item["amount"],
+                due_at=item["due_at"],
+            )
+            for item in schedule
+        ]
+        enrollment = FakeEnrollment(
+            status=EnrollmentStatus.ENROLLED,
+            enrolled_at=enrolled_at,
+        )
+        floor = enrollment_cutoff_floor(
+            cohort_start=cohort_start,
+            enrolled_at=enrolled_at,
+        )
+        check_on_dec_3 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+
+        assert (
+            mark_overdue_installments(
+                installments, now=check_on_dec_3, min_anchor=floor
+            )
+            == 0
+        )
+        sync_enrollment_installment_state(
+            enrollment=enrollment,
+            installments=installments,
+            duration_weeks=12,
+            cohort_start=cohort_start,
+            cohort_requires_approval=False,
+            now=check_on_dec_3,
+        )
+        assert installments[0].status == InstallmentStatus.PENDING
+        assert enrollment.access_suspended is False
+
+    def test_premature_cross_month_missed_row_is_auto_repaired(self):
+        # If a billing run already marked a Dec 2 enrollee's Nov-30-anchored
+        # installment as MISSED, reconciling with the floor reverts it to PENDING.
+        cohort_start = datetime(2026, 10, 21, 10, 0, tzinfo=timezone.utc)
+        enrolled_at = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        installments = [
+            FakeInstallment(
+                installment_number=1,
+                amount=5_000_000,
+                status=InstallmentStatus.MISSED,
+                due_at=datetime(
+                    2026, 11, 29, 23, 0, tzinfo=timezone.utc
+                ),  # Mon Nov 30 WAT
+            )
+        ]
+        floor = enrollment_cutoff_floor(
+            cohort_start=cohort_start,
+            enrolled_at=enrolled_at,
+        )
+        changed = mark_overdue_installments(
+            installments,
+            now=datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc),
+            min_anchor=floor,
+        )
+        assert changed == 1
+        assert installments[0].status == InstallmentStatus.PENDING
