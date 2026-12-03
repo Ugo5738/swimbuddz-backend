@@ -37,6 +37,7 @@ from services.academy_service.models import (
     AcademyMilestoneRemedialDrill,
     AcademyMilestoneVersion,
     AcademyStudentDrillAssignment,
+    Cohort,
     Enrollment,
     Milestone,
     MilestoneEventType,
@@ -60,6 +61,7 @@ from services.academy_service.services.parity import (
 from services.academy_service.services.requirements_resolver import (
     requirements_sha256,
 )
+from services.academy_service.services.v2_syllabus import build_program_v2_syllabus
 
 router = APIRouter(prefix="/competencies", tags=["academy-competency-passport"])
 
@@ -997,12 +999,27 @@ async def get_enrollment_v2_learning_plan(
     )
     drill_assignments = await serialize_drill_assignments(db, assigned_rows)
 
+    effective_program_id = enrollment.program_id
+    if effective_program_id is None and enrollment.cohort_id is not None:
+        effective_program_id = await db.scalar(
+            select(Cohort.program_id).where(Cohort.id == enrollment.cohort_id)
+        )
+    v2_syllabus = (
+        await build_program_v2_syllabus(db, effective_program_id)
+        if effective_program_id is not None
+        else None
+    )
+    v2_modules = v2_syllabus["modules"] if v2_syllabus else []
+    has_v2_syllabus = bool(v2_syllabus and v2_syllabus["has_v2_curriculum"])
+
     if snapshot is None:
         return {
             "enrollment_id": str(enrollment.id),
             "cohort_id": str(enrollment.cohort_id) if enrollment.cohort_id else None,
             "has_frozen_requirements": False,
+            "has_v2_syllabus": has_v2_syllabus,
             "snapshot_sha256": None,
+            "modules": v2_modules,
             "milestones": [],
             "drill_assignments": drill_assignments,
         }
@@ -1136,7 +1153,9 @@ async def get_enrollment_v2_learning_plan(
         "enrollment_id": str(enrollment.id),
         "cohort_id": str(enrollment.cohort_id) if enrollment.cohort_id else None,
         "has_frozen_requirements": True,
+        "has_v2_syllabus": has_v2_syllabus,
         "snapshot_sha256": snapshot.sha256,
+        "modules": v2_modules,
         "milestones": projected_milestones,
         "drill_assignments": drill_assignments,
     }
