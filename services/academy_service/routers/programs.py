@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from libs.auth.dependencies import get_optional_user, is_admin_or_service
 from services.academy_service.routers._shared import (
     AsyncSession,
     AuthUser,
@@ -25,6 +26,7 @@ from services.academy_service.routers._shared import (
     status,
     uuid,
 )
+from services.academy_service.services.v2_syllabus import build_program_v2_syllabus
 
 router = APIRouter(tags=["academy"])
 logger = get_logger(__name__)
@@ -130,6 +132,26 @@ async def get_program(
     resp = ProgramResponse.model_validate(program)
     resp.cover_image_url = await resolve_media_url(program.cover_image_media_id)
     return resp
+
+
+@router.get("/programs/{program_id}/curriculum-v2")
+async def get_program_curriculum_v2(
+    program_id: uuid.UUID,
+    current_user: AuthUser | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Read-only V2 stacked syllabus (modules, lessons, drills, milestones, quizzes).
+
+    Publicly readable for published programmes; unpublished drafts require admin access.
+    """
+    program = await db.get(Program, program_id)
+    if program is None:
+        raise HTTPException(status_code=404, detail="Program not found")
+    if not program.is_published and not (
+        current_user is not None and is_admin_or_service(current_user)
+    ):
+        raise HTTPException(status_code=404, detail="Program not found")
+    return await build_program_v2_syllabus(db, program.id)
 
 
 @router.put("/programs/{program_id}", response_model=ProgramResponse)

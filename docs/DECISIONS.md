@@ -735,6 +735,40 @@
 
 ---
 
+## ADR-029: Internal Level 1 Coach Training Curriculum, SwimBuddz Beginner Method & V2 Syllabus Display Bridge (3 December 2026)
+- **Status:** Implemented & Enforced (V2 Catalog Seed + Read-Only V2 Display Bridge Live; Cohort 0 Commercial/Schedule Parameters Open)
+- **Context & Why:**
+  - A single Lead Coach currently delivers Academy cohorts across Festac, Yaba, and Victoria Island—creating a single point of failure and capping growth—while embodying SwimBuddz's adult-learning and efficiency-first philosophy. Launching a separate public "Coach Training Institute" or inventing a competing 5-level coaching ladder would fragment focus and collide with the existing Grade 1–3 progression system (`COACH_OPERATIONS_FRAMEWORK.md`).
+  - Classic textbook Total Immersion (TI) freestyle drills (*Zen Skate*, *SpearSwitch*, *2-beat kick*) assume intermediate swim comfort and overwhelm raw anxious adult beginners. SwimBuddz's proven Lagos beginner delivery uses structured adult scaffolding first (standing recovery, wall/kickboard/vertical flutter kick, 4-step quadrant side breathing) before transitioning into TI-aligned rotation and efficiency mechanics (center-snorkel 90° roll, extended-arm swap, bent-elbow "broken arm" pull finishing to thigh, high-elbow recovery, side-balance breathing).
+  - Operationally, the V2 Competency Library (`ADR-010`) already allowed admins to compose reusable Drills, Lessons, Quizzes, Milestones, and Modules and stack them onto Programmes/Cohorts (`/admin/academy/curriculum-library`, `/admin/academy/requirements`), but (a) lacked SwimBuddz's actual Beginner Method and Coach Level 1 blocks in the seed catalog, and (b) public program pages (`/academy/programs/[slug]`), member program pages (`/account/academy/programs/[id]`), and student enrollment dashboards (`/account/academy/enrollments/[id]`) only displayed legacy V1 `ProgramCurriculum` / `Milestone` rows—forcing admins to duplicate every V2-built programme into V1.
+- **Decision & Non-Negotiable Invariants:**
+  - **Stage 1 Internal Pipeline Mapped to Grade 1–3:** Run coach training first as an internal standardization pipeline feeding directly into **Grade 1 Foundational Coach** (`COACH_OPERATIONS_FRAMEWORK.md`), with Educator/Assessor as endorsements on Grade 3. External B2B pool/school upskilling (Stage 2) and any public institute with external accreditation (Stage 3) follow only after internal cohorts prove consistent learner outcomes. Strictly separate *Certificate of Completion*, *SwimBuddz Level 1 Competency Certificate*, and *External Accredited Qualification*; internal safety lessons never replace mandatory external practical First Aid + CPR certification.
+  - **4-Stage SwimBuddz Beginner Method & 5-Step Teach-Back Loop:** Standardize beginner coaching and Level 1 coach training around the 4 stages (`Comfort with the Water`, `Movement Foundations`, `Head Rotation`, `Body Rotation & Full Integration`) codified in `LEVEL_1_COACH_TRAINING_CURRICULUM.md`, delivered via the mandatory **5-Step Drill Delivery Loop (`WHY → SHOW → HEAR BACK → TRY → ONE-CUE`)**—no student pushes off until the coach has explained the physics *why*, demoed one focal point, and heard back from the student in their own words. Transitional head-up kickboard drills must explicitly teach the seesaw hip-drop trade-off.
+  - **End-of-Class Register & Milestone Video Standards:** Coaches must verify and mark attendance exceptions (`Absent`, `Late`, `Excused`) before leaving deck (`ADR-004`), enforce walk-in/guest waiver gates (`ADR-006`), capture consented 10–20s waterline side clips directly to the Media Vault (`ADR-012`), apply camera-angle honesty (`ADR-013`), and write mandatory constructive rejection feedback + 1 remedial drill (`ADR-009`, `ADR-010`).
+  - **Duration, Mid-Program Assistant Gate & Practicum Protection:** Level 1 comprises **12 × 2-hour classes** in **≤ 3 months** (never < 4 weeks; 8-week fast-track or 12-week weekly). Passing Class 5 clears **Supervised Deck Assisting** (relieving the Lead Coach without independent supervision); live micro-teaching (Classes 11–12) uses free *Intro-to-Water* clinics or disclosed practice groups (never disrupting full-paying Island cohorts); final Grade 1 sign-off requires joint Lead Coach + Founder assessment.
+  - **Composable V2 Building-Block Catalog (`scripts/seed/academy_curriculum_v2.py` + `academy_curriculum_v2_blocks.py`):** Idempotently seeds 18 Beginner Method drills (`DRL-BEG-*`), 7 Beginner lessons (`LSN-BEG-*`), 4 Beginner milestones (`MS-BEG-*`), 4 stackable Beginner modules (`MOD-BEG-S1..S4`), plus 6 Coach L1 drills (`DRL-COACH-*`), 3 Coach quizzes (`QZ-COACH-*`), 5 Coach lessons (`LSN-COACH-*`), 3 Coach safety-gate milestones (`MS-COACH-L1-*`), 3 Coach modules (`MOD-COACH-L1-*`), and remedial drill links alongside existing `F1–F4, S1, A1` blocks. Admins can stack the exact same Beginner modules into *Student Beginner*, *Accelerated*, and *Level 1 Coach Certification* programmes in any sequence via `/admin/academy/requirements` (with auto-incrementing module order and track filter pills in `/admin/academy/curriculum-library`).
+  - **Read-Only V2 Syllabus Display Bridge (`GET /api/v1/academy/programs/{program_id}/curriculum-v2` & Enriched `v2-plan`):**
+    - `v2_syllabus.build_program_v2_syllabus` resolves a programme's stacked published V2 modules, lessons, ordered drills (with focal cues & steps), milestones, and quizzes in batched read-only queries without mutating legacy `StudentProgress`, graduation, or class balances.
+    - Published programmes expose `/academy/programs/{program_id}/curriculum-v2` publicly; unpublished drafts return `404` to non-admins.
+    - `GET /academy/competencies/enrollments/{enrollment_id}/v2-plan` additively returns `has_v2_syllabus` and stacked `modules` both before and after cohort freeze.
+    - Public program pages (`/academy/programs/[slug]`), member program pages (`/account/academy/programs/[id]`), admin program detail (`/admin/academy/programs/[id]`), and enrolled learner views (`/account/academy/enrollments/[id]` via `LearnerV2PlanPanel` + `V2CurriculumView`) render the V2 modular syllabus automatically when present, falling back seamlessly to V1 weekly curricula and hiding the empty legacy milestone box on purely V2 programmes.
+- **Canonical Docs & Code:**
+  - `docs/academy/LEVEL_1_COACH_TRAINING_CURRICULUM.md`
+  - `swimbuddz-backend/scripts/seed/academy_curriculum_v2.py`
+  - `swimbuddz-backend/scripts/seed/academy_curriculum_v2_blocks.py`
+  - `swimbuddz-backend/services/academy_service/services/v2_syllabus.py`
+  - `swimbuddz-backend/services/academy_service/routers/programs.py` (`GET /programs/{program_id}/curriculum-v2`)
+  - `swimbuddz-backend/services/academy_service/routers/competencies.py` (`GET /competencies/enrollments/{enrollment_id}/v2-plan`)
+  - `swimbuddz-frontend/src/components/academy/V2CurriculumView.tsx`
+  - `swimbuddz-frontend/src/components/academy/LearnerV2PlanPanel.tsx`
+  - `swimbuddz-frontend/src/app/(public)/academy/programs/[slug]/page.tsx`
+  - `swimbuddz-frontend/src/app/(member)/account/academy/programs/[id]/page.tsx`
+  - `swimbuddz-frontend/src/app/(member)/account/academy/enrollments/[id]/page.tsx`
+  - `swimbuddz-frontend/src/app/(admin)/admin/academy/curriculum-library/page.tsx`
+  - `swimbuddz-frontend/src/app/(admin)/admin/academy/requirements/page.tsx`
+
+---
+
 ## Template for Adding New Decisions
 
 Whenever a new product, pricing, accounting, curriculum, or architectural decision is made during a conversation, append a new `ADR-XXX` entry using this structure:
