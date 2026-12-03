@@ -30,6 +30,15 @@ logger = get_logger(__name__)
 _FILENAME_SAFE = re.compile(r"[^A-Za-z0-9._()\- ]+")
 
 
+def _format_span_token(total_seconds: int) -> str:
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
+    seconds = total_seconds % 60
+    if hours > 0:
+        return f"{hours:02d}h{minutes:02d}m{seconds:02d}s"
+    return f"{minutes:02d}m{seconds:02d}s"
+
+
 def _clip_filename(
     *,
     clip_title: str | None,
@@ -39,9 +48,7 @@ def _clip_filename(
 ) -> str:
     start_s = max(0, start_ms // 1000)
     end_s = max(start_s + 1, end_ms // 1000)
-    span = (
-        f"{start_s // 60:02d}m{start_s % 60:02d}s-{end_s // 60:02d}m{end_s % 60:02d}s"
-    )
+    span = f"{_format_span_token(start_s)}-{_format_span_token(end_s)}"
     raw_base = (clip_title or "").strip() or (
         Path(original_filename).stem if original_filename else "swim-clip"
     )
@@ -145,16 +152,17 @@ async def build_member_vault_clip(clip_id: str) -> dict:
                 crf = "20" if save_to_vault else "26"
                 preset = "fast" if save_to_vault else "veryfast"
                 audio_bitrate = "128k" if save_to_vault else "96k"
+                encode_timeout = max(600, min(7200, int(duration * 4) + 300))
                 encode_res = subprocess.run(
                     [
                         "ffmpeg",
                         "-y",
                         "-ss",
-                        str(start),
+                        f"{start:.3f}",
                         "-i",
                         source,
                         "-t",
-                        str(duration),
+                        f"{duration:.3f}",
                         "-c:v",
                         "libx264",
                         "-preset",
@@ -171,7 +179,7 @@ async def build_member_vault_clip(clip_id: str) -> dict:
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=600,
+                    timeout=encode_timeout,
                 )
                 if encode_res.returncode:
                     return encode_res, False
@@ -284,6 +292,11 @@ async def build_member_vault_clip(clip_id: str) -> dict:
                         },
                     )
                     db.add(new_item)
+                    # Flush the new MediaItem before referencing it from
+                    # MediaVaultClip.saved_media_item_id so Postgres FK
+                    # constraint fk_media_vault_clips_saved_media_item_id
+                    # sees the parent media_items row first.
+                    await db.flush()
                     vault_row.used_bytes = int(vault_row.used_bytes or 0) + clip_size
                     clip.status = "ready"
                     clip.object_key = object_key
@@ -306,11 +319,16 @@ async def build_member_vault_clip(clip_id: str) -> dict:
         return {"status": "ready"}
     except Exception as exc:
         logger.exception("Member video clip %s failed", uid)
+        user_error = (
+            str(exc)[:300]
+            if isinstance(exc, ValueError)
+            else "Clip rendering failed while saving. Please try again or contact the media team."
+        )
         async with AsyncSessionLocal() as db:
             clip = await db.get(MediaVaultClip, uid)
             if clip:
                 clip.status = "failed"
-                clip.error_message = str(exc)[:500]
+                clip.error_message = user_error
                 await db.commit()
         return {"status": "failed"}
 
