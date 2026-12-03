@@ -28,11 +28,45 @@ MIN_DEPOSIT_RATIO = 1 / 3
 # the first day of the month after it is due. Access can be suspended from
 # 00:00 WAT on the second day of that month. This gives every learner the same
 # predictable month-end boundary regardless of the installment's due day.
+#
+# Month-boundary enrollment floor (Dec 2026, ADR-007): ``build_schedule()``
+# aligns weekly blocks to Monday 00:00 WAT, which can step up to 6 days back
+# into the previous calendar month (e.g. enrolling Wed Dec 2 or starting a
+# cohort Sat Dec 5 anchors to Mon Nov 30). Evaluating the cutoff from
+# ``max(due_at, min_anchor)`` ensures an installment can never expire on the
+# day of enrollment or before the cohort begins.
 
 
-def installment_access_cutoff(due_at: datetime) -> datetime:
+def _ensure_aware_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=ZoneInfo("UTC"))
+    return dt.astimezone(ZoneInfo("UTC"))
+
+
+def enrollment_cutoff_floor(
+    *,
+    cohort_start: datetime | None = None,
+    enrolled_at: datetime | None = None,
+) -> datetime | None:
+    """Return the earliest date from which an enrollment's grace cutoff can start."""
+    candidates = [
+        _ensure_aware_utc(dt) for dt in (cohort_start, enrolled_at) if dt is not None
+    ]
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def installment_access_cutoff(
+    due_at: datetime,
+    *,
+    min_anchor: datetime | None = None,
+) -> datetime:
     """Return the UTC instant at which an unpaid installment blocks access."""
-    due_wat = due_at.astimezone(WAT_TZ)
+    effective_due = _ensure_aware_utc(due_at)
+    if min_anchor is not None:
+        effective_due = max(effective_due, _ensure_aware_utc(min_anchor))
+    due_wat = effective_due.astimezone(WAT_TZ)
     if due_wat.month == 12:
         year, month = due_wat.year + 1, 1
     else:
@@ -300,16 +334,18 @@ def mark_overdue_installments(
     installments: list,
     *,
     now: datetime,
+    min_anchor: datetime | None = None,
 ) -> int:
     """Reconcile unpaid statuses against the month-boundary grace policy.
 
     Reverting premature ``MISSED`` rows is intentional: it repairs enrollments
-    evaluated under the former 72-hour policy and lets the normal state sync
-    restore access without a member-specific exception.
+    evaluated under the former 72-hour policy (or cross-month Monday anchors)
+    and lets the normal state sync restore access without a member-specific
+    exception.
     """
     changed = 0
     for installment in installments:
-        cutoff = installment_access_cutoff(installment.due_at)
+        cutoff = installment_access_cutoff(installment.due_at, min_anchor=min_anchor)
         if installment.status == InstallmentStatus.PENDING and cutoff <= now:
             installment.status = InstallmentStatus.MISSED
             changed += 1
@@ -374,8 +410,13 @@ def sync_enrollment_installment_state(
     # month-boundary grace cutoff has passed. Ignores block index entirely so a
     # student whose installment is due next month isn't flagged because the
     # cohort calendar's block boundary has rolled over.
+    cutoff_floor = enrollment_cutoff_floor(
+        cohort_start=cohort_start,
+        enrolled_at=getattr(enrollment, "enrolled_at", None)
+        or getattr(enrollment, "created_at", None),
+    )
     is_required_installment_unpaid = any(
-        installment_access_cutoff(i.due_at) <= effective_now
+        installment_access_cutoff(i.due_at, min_anchor=cutoff_floor) <= effective_now
         and i.status not in paid_statuses
         for i in installments
     )
