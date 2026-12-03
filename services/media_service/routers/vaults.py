@@ -419,7 +419,13 @@ async def _vault_response(
         approved_count,
         social_ready_count,
     ) = counts.one()
-    role = await effective_vault_role(db, vault_id=vault.id, actor=actor)
+    assigned_role = await effective_vault_role(
+        db, vault_id=vault.id, actor=actor, include_attendee=False
+    )
+    is_assigned = bool(
+        actor.is_admin or assigned_role in {"contributor", "curator", "admin"}
+    )
+    role = assigned_role or await verified_attendee_role(db, vault=vault, actor=actor)
     if vault.owner_member_id == actor.member_id:
         role = role or "contributor"
     ctx = (await _load_vault_session_context([vault])).get(vault.id, {})
@@ -427,6 +433,7 @@ async def _vault_response(
     return response.model_copy(
         update={
             "effective_role": role,
+            "is_assigned": is_assigned,
             "location_name": vault.location_name or ctx.get("location_name"),
             "item_count": int(item_count or 0),
             "pending_review_count": int(pending_count or 0),
@@ -545,6 +552,10 @@ async def _vault_list_responses(
             VaultResponse.model_validate(vault).model_copy(
                 update={
                     "effective_role": resolved_role,
+                    "is_assigned": bool(
+                        actor.is_admin
+                        or resolved_role in {"contributor", "curator", "admin"}
+                    ),
                     "location_name": vault.location_name or ctx.get("location_name"),
                     "item_count": total_c,
                     "pending_review_count": pending_c,
@@ -1770,10 +1781,16 @@ def _library_access_conditions(
             MediaVault.session_id.in_(attended_ids or []),
             MediaVault.attendee_can_view.is_(True),
             ~MediaVault.id.in_(denied),
-            MediaItem.review_status.in_(["approved", "published"]),
-            MediaItem.consent_status == "cleared",
-            MediaItem.session_visibility == "session_participants",
+            or_(
+                MediaItem.uploaded_by == actor.auth_id,
+                and_(
+                    MediaItem.review_status.in_(["approved", "published"]),
+                    MediaItem.consent_status == "cleared",
+                    MediaItem.session_visibility == "session_participants",
+                ),
+            ),
         )
+        .correlate(MediaItem)
         .exists()
     )
     return [*conditions, or_(grant, standing_grant, owns_collection, attended)]

@@ -254,6 +254,55 @@ def test_library_visibility_with_real_query_execution(monkeypatch):
     assert len(standing_visible) == 13
     assert personal_item_id not in standing_visible
     assert archived_item_id not in standing_visible
+
+    # Attendee sees their own pending upload in an attended session vault,
+    # while another swimmer's unapproved upload remains hidden.
+    attendee = VaultActor(auth_id=uuid4(), member_id=uuid4(), is_admin=False)
+    attended_session_id = uuid4()
+    attended_vault_id = uuid4().hex
+    conn.execute(
+        "INSERT INTO media_vaults (id, deleted_at, owner_member_id, session_id, attendee_can_view, status) VALUES (?,?,?,?,?,?)",
+        (attended_vault_id, None, None, attended_session_id.hex, 1, "open"),
+    )
+    own_pending_id = uuid4().hex
+    other_pending_id = uuid4().hex
+    conn.execute(
+        "INSERT INTO media_items (id,vault_id,soft_deleted_at,processing_status,uploaded_by,review_status,consent_status,session_visibility) VALUES (?,?,?,?,?,?,?,?)",
+        (
+            own_pending_id,
+            attended_vault_id,
+            None,
+            "ready",
+            attendee.auth_id.hex,
+            "unreviewed",
+            "unreviewed",
+            "private",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO media_items (id,vault_id,soft_deleted_at,processing_status,uploaded_by,review_status,consent_status,session_visibility) VALUES (?,?,?,?,?,?,?,?)",
+        (
+            other_pending_id,
+            attended_vault_id,
+            None,
+            "ready",
+            other.hex,
+            "unreviewed",
+            "unreviewed",
+            "private",
+        ),
+    )
+    attendee_query = select(MediaItem.id).where(
+        *vaults._library_access_conditions(attendee, [attended_session_id])
+    )
+    attendee_sql = str(
+        attendee_query.compile(
+            dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    attendee_visible = {row[0] for row in conn.execute(attendee_sql)}
+    assert own_pending_id in attendee_visible
+    assert other_pending_id not in attendee_visible
     conn.close()
 
 
