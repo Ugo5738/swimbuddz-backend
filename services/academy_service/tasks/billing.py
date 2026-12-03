@@ -21,6 +21,7 @@ from services.academy_service.models import (
     InstallmentStatus,
 )
 from services.academy_service.services.installments import (
+    enrollment_cutoff_floor,
     mark_overdue_installments,
     sync_enrollment_installment_state,
 )
@@ -82,7 +83,13 @@ async def evaluate_installment_compliance():
                     # Installment plans must come only from explicit member opt-in at checkout.
                     continue
 
-                mark_overdue_installments(installments, now=now)
+                cutoff_floor = enrollment_cutoff_floor(
+                    cohort_start=cohort.start_date,
+                    enrolled_at=enrollment.enrolled_at or enrollment.created_at,
+                )
+                mark_overdue_installments(
+                    installments, now=now, min_anchor=cutoff_floor
+                )
                 prev_status = enrollment.status
                 prev_tuple = (
                     enrollment.status,

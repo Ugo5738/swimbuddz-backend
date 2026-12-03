@@ -112,6 +112,7 @@ from services.academy_service.schemas import (
 from services.academy_service.services.installments import (
     build_schedule,
     compute_withdrawal_refund,
+    enrollment_cutoff_floor,
     mark_overdue_installments,
     sync_enrollment_installment_state,
 )
@@ -474,7 +475,11 @@ async def _sync_installment_state_for_enrollment(
         return installments
 
     effective_now = now_dt or utc_now()
-    mark_overdue_installments(installments, now=effective_now)
+    cutoff_floor = enrollment_cutoff_floor(
+        cohort_start=cohort.start_date,
+        enrolled_at=enrollment.enrolled_at or enrollment.created_at,
+    )
+    mark_overdue_installments(installments, now=effective_now, min_anchor=cutoff_floor)
     sync_enrollment_installment_state(
         enrollment=enrollment,
         installments=installments,
