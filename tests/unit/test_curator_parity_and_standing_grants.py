@@ -453,15 +453,23 @@ async def test_build_clip_save_to_vault_flushes_media_item_before_linking_clip(
     monkeypatch.setattr(member_clips, "AsyncSessionLocal", lambda: _FakeSession())
     monkeypatch.setattr(
         member_clips.storage_service,
+        "bucket_private",
+        "test-private-bucket",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        member_clips.storage_service,
         "s3_client",
         SimpleNamespace(
             download_file=lambda bucket, key, dst: Path(dst).write_bytes(b"src")
         ),
+        raising=False,
     )
     monkeypatch.setattr(
         member_clips.storage_service,
         "upload_private_fileobj",
         AsyncMock(return_value="ok"),
+        raising=False,
     )
 
     ffmpeg_calls: list[tuple[list[str], int]] = []
@@ -553,12 +561,19 @@ async def test_build_clip_sanitizes_internal_db_errors(monkeypatch):
     monkeypatch.setattr(member_clips, "AsyncSessionLocal", lambda: _FakeSession())
     monkeypatch.setattr(
         member_clips.storage_service,
+        "bucket_private",
+        "test-private-bucket",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        member_clips.storage_service,
         "s3_client",
         SimpleNamespace(
             download_file=lambda *args: (_ for _ in ()).throw(
                 RuntimeError("psycopg.errors.ForeignKeyViolation SQL dump")
             )
         ),
+        raising=False,
     )
 
     result = await member_clips.build_member_vault_clip(str(clip_id))
