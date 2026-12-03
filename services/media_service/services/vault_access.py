@@ -114,6 +114,7 @@ async def effective_vault_role(
     vault_id: uuid.UUID,
     actor: VaultActor,
     at: Optional[datetime] = None,
+    include_attendee: bool = True,
 ) -> Optional[str]:
     if actor.is_admin:
         return "admin"
@@ -144,7 +145,7 @@ async def effective_vault_role(
             roles.append(standing_role)
     if roles:
         return max(roles, key=lambda role: ROLE_RANK.get(role, -1))
-    if not vault:
+    if not vault or not include_attendee:
         return None
     return await verified_attendee_role(db, vault=vault, actor=actor)
 

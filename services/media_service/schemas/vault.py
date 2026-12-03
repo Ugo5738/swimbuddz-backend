@@ -125,6 +125,7 @@ class VaultResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     effective_role: Optional[str] = None
+    is_assigned: bool = False
     item_count: int = 0
     pending_review_count: int = 0
     video_count: int = 0

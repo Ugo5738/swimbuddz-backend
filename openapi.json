@@ -154708,6 +154708,11 @@
             ],
             "title": "Effective Role"
           },
+          "is_assigned": {
+            "type": "boolean",
+            "title": "Is Assigned",
+            "default": false
+          },
           "item_count": {
             "type": "integer",
             "title": "Item Count",

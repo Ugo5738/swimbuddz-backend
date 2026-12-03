@@ -357,9 +357,211 @@ def test_clip_filename_and_label_merging():
         end_ms=16000,
     )
     assert name == "Amara 25m Freestyle-clip-00m04s-00m16s.mp4"
+    long_name = _clip_filename(
+        clip_title="Full Set",
+        original_filename="IMG_2002.MOV",
+        start_ms=12_450,
+        end_ms=3_665_000,
+    )
+    assert long_name == "Full Set-clip-00m12s-01h01m05s.mp4"
     assert _merge_clip_labels(["Reel", "clip", "Freestyle"]) == [
         "Reel",
         "clip",
         "Freestyle",
     ]
     assert _merge_clip_labels(["Reel"]) == ["Reel", "Clip"]
+
+
+@pytest.mark.asyncio
+async def test_build_clip_save_to_vault_flushes_media_item_before_linking_clip(
+    monkeypatch,
+):
+    from datetime import date
+    from pathlib import Path
+    from services.media_service.tasks import member_clips
+
+    vault_id = uuid.uuid4()
+    source_id = uuid.uuid4()
+    clip_id = uuid.uuid4()
+    uploader_id = uuid.uuid4()
+    events: list[str] = []
+
+    clip_row = SimpleNamespace(
+        id=clip_id,
+        media_item_id=source_id,
+        status="pending",
+        requested_by_role="curator",
+        save_to_vault=True,
+        clip_title="40m Cut",
+        clip_labels=["Reel", "Custom Tag"],
+        start_ms=12_450,
+        end_ms=2_412_450,
+        object_key=None,
+        saved_media_item_id=None,
+        error_message=None,
+    )
+    source_item = SimpleNamespace(
+        id=source_id,
+        vault_id=vault_id,
+        object_key="vaults/2026-12-01/v/originals/src.mov",
+        proxy_object_key="vault-derivatives/v/src/proxy.mp4",
+        allow_member_clips=False,
+        source_session_id=None,
+        consent_status="cleared",
+        original_filename="IMG_0745.mov",
+        uploaded_by=uploader_id,
+    )
+    vault_row = SimpleNamespace(
+        id=vault_id,
+        capture_date=date(2026, 12, 1),
+        session_id=None,
+        deleted_at=None,
+        used_bytes=100,
+        default_allow_member_clips=False,
+        default_allow_member_downloads=False,
+    )
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, model, pk):
+            if pk == clip_id:
+                return clip_row
+            if pk == source_id:
+                return source_item
+            if pk == vault_id:
+                return vault_row
+            return None
+
+        def add(self, obj):
+            events.append(f"add:{type(obj).__name__}")
+
+        async def flush(self):
+            assert clip_row.saved_media_item_id is None
+            events.append("flush")
+
+        async def commit(self):
+            if clip_row.saved_media_item_id is not None:
+                events.append("commit:linked")
+            else:
+                events.append(f"commit:{clip_row.status}")
+
+    monkeypatch.setattr(member_clips, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(
+        member_clips.storage_service,
+        "s3_client",
+        SimpleNamespace(
+            download_file=lambda bucket, key, dst: Path(dst).write_bytes(b"src")
+        ),
+    )
+    monkeypatch.setattr(
+        member_clips.storage_service,
+        "upload_private_fileobj",
+        AsyncMock(return_value="ok"),
+    )
+
+    ffmpeg_calls: list[tuple[list[str], int]] = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            return SimpleNamespace(returncode=0, stdout="3000.0\n", stderr="")
+        ffmpeg_calls.append((cmd, kwargs.get("timeout", 0)))
+        Path(cmd[-1]).write_bytes(b"rendered-mp4")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(member_clips.subprocess, "run", fake_run)
+
+    result = await member_clips.build_member_vault_clip(str(clip_id))
+    assert result["status"] == "ready"
+    assert clip_row.saved_media_item_id is not None
+    # New MediaItem must be added and flushed BEFORE clip.saved_media_item_id is committed
+    assert events == [
+        "commit:processing",
+        "add:MediaItem",
+        "flush",
+        "commit:linked",
+    ]
+    encode_cmd, encode_timeout = ffmpeg_calls[0]
+    assert "12.450" in encode_cmd
+    assert "2400.000" in encode_cmd
+    assert encode_timeout > 600
+
+
+@pytest.mark.asyncio
+async def test_build_clip_sanitizes_internal_db_errors(monkeypatch):
+    from datetime import date
+    from services.media_service.tasks import member_clips
+
+    vault_id = uuid.uuid4()
+    source_id = uuid.uuid4()
+    clip_id = uuid.uuid4()
+    clip_row = SimpleNamespace(
+        id=clip_id,
+        media_item_id=source_id,
+        status="pending",
+        requested_by_role="curator",
+        save_to_vault=True,
+        clip_title=None,
+        clip_labels=[],
+        start_ms=0,
+        end_ms=5000,
+        object_key=None,
+        saved_media_item_id=None,
+        error_message=None,
+    )
+    source_item = SimpleNamespace(
+        id=source_id,
+        vault_id=vault_id,
+        object_key="k",
+        proxy_object_key="p",
+        allow_member_clips=False,
+        source_session_id=None,
+        consent_status="cleared",
+        original_filename="a.mov",
+        uploaded_by=uuid.uuid4(),
+    )
+    vault_row = SimpleNamespace(
+        id=vault_id,
+        capture_date=date(2026, 12, 1),
+        session_id=None,
+        deleted_at=None,
+    )
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, model, pk):
+            if pk == clip_id:
+                return clip_row
+            if pk == source_id:
+                return source_item
+            if pk == vault_id:
+                return vault_row
+            return None
+
+        async def commit(self):
+            return None
+
+    monkeypatch.setattr(member_clips, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(
+        member_clips.storage_service,
+        "s3_client",
+        SimpleNamespace(
+            download_file=lambda *args: (_ for _ in ()).throw(
+                RuntimeError("psycopg.errors.ForeignKeyViolation SQL dump")
+            )
+        ),
+    )
+
+    result = await member_clips.build_member_vault_clip(str(clip_id))
+    assert result["status"] == "failed"
+    assert "psycopg" not in (clip_row.error_message or "")
+    assert "Clip rendering failed" in (clip_row.error_message or "")
