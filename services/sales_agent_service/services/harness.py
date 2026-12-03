@@ -181,7 +181,11 @@ async def _is_own_bot_echo(
         for d in recent_drafts:
             if not d.final_sent_text or d.reviewed_at is None:
                 continue
-            if _normalize_echo_text(d.final_sent_text) != norm_echo:
+            norm_final = _normalize_echo_text(d.final_sent_text)
+            text_matches = norm_final == norm_echo or (
+                len(norm_echo) >= 12 and norm_echo in norm_final
+            )
+            if not text_matches:
                 continue
             reviewed_at = d.reviewed_at
             compare_now = (
