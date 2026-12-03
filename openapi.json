@@ -18883,6 +18883,53 @@
         }
       }
     },
+    "/api/v1/academy/programs/{program_id}/curriculum-v2": {
+      "get": {
+        "tags": [
+          "academy"
+        ],
+        "summary": "Get Program Curriculum V2",
+        "description": "Read-only V2 stacked syllabus (modules, lessons, drills, milestones, quizzes).\n\nPublicly readable for published programmes; unpublished drafts require admin access.",
+        "operationId": "get_program_curriculum_v2_academy_programs__program_id__curriculum_v2_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "program_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Program Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/academy/milestones": {
       "post": {
         "tags": [

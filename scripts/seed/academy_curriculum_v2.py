@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Seed the canonical SwimBuddz Academy V2 curriculum catalog (F1-F4, S1, A1).
+Seed the canonical SwimBuddz Academy V2 curriculum catalog:
+- Foundations & TI tracks (F1-F4, S1, A1)
+- SwimBuddz Beginner Method (Stages 1-4: Adult Scaffolding + Efficiency Rotation)
+- SwimBuddz Level 1 Coach Certification blocks (Etiquette, Teach-Back Loop, Ops & Practicum)
 
 PRODUCTION-SAFE & IDEMPOTENT:
 - Only seeds reusable V2 catalog definitions, version 1 published releases, and
@@ -24,6 +27,18 @@ sys.path.insert(0, project_root)
 
 from libs.common.datetime_utils import utc_now  # noqa: E402
 from libs.db.config import AsyncSessionLocal  # noqa: E402
+from scripts.seed.academy_curriculum_v2_blocks import (  # noqa: E402
+    BEGINNER_METHOD_DRILLS,
+    BEGINNER_METHOD_LESSONS,
+    BEGINNER_METHOD_MILESTONES,
+    BEGINNER_METHOD_MODULES,
+    COACH_L1_DRILLS,
+    COACH_L1_LESSONS,
+    COACH_L1_MILESTONES,
+    COACH_L1_MODULES,
+    COACH_L1_QUIZZES,
+    EXTENDED_REMEDIAL_DRILLS,
+)
 from services.academy_service.models import (  # noqa: E402
     AcademyDrill,
     AcademyDrillVersion,
@@ -708,6 +723,14 @@ REMEDIAL_DRILLS = [
         "Keep forearm sculls wide and horizontal; avoid vertical splashing.",
     ),
 ]
+
+# Append reusable SwimBuddz Beginner Method + Level 1 Coach Certification blocks
+DRILLS = [*DRILLS, *BEGINNER_METHOD_DRILLS, *COACH_L1_DRILLS]
+MILESTONES = [*MILESTONES, *BEGINNER_METHOD_MILESTONES, *COACH_L1_MILESTONES]
+QUIZZES = [*QUIZZES, *COACH_L1_QUIZZES]
+LESSONS = [*LESSONS, *BEGINNER_METHOD_LESSONS, *COACH_L1_LESSONS]
+MODULES = [*MODULES, *BEGINNER_METHOD_MODULES, *COACH_L1_MODULES]
+REMEDIAL_DRILLS = [*REMEDIAL_DRILLS, *EXTENDED_REMEDIAL_DRILLS]
 
 
 async def _get_or_create_definition(
