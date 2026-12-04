@@ -754,20 +754,30 @@
     - Published programmes expose `/academy/programs/{program_id}/curriculum-v2` publicly; unpublished drafts return `404` to non-admins.
     - `GET /academy/competencies/enrollments/{enrollment_id}/v2-plan` additively returns `has_v2_syllabus` and stacked `modules` both before and after cohort freeze.
     - Public program pages (`/academy/programs/[slug]`), member program pages (`/account/academy/programs/[id]`), admin program detail (`/admin/academy/programs/[id]`), and enrolled learner views (`/account/academy/enrollments/[id]` via `LearnerV2PlanPanel` + `V2CurriculumView`) render the V2 modular syllabus automatically when present, falling back seamlessly to V1 weekly curricula and hiding the empty legacy milestone box on purely V2 programmes.
+  - **In-App Progressive-Disclosure Guidance (`HelpTip` + `CurriculumGuideCard`) & Idempotent V2 Draft Pathway Seeder:**
+    - Every Academy V2 admin surface (`/admin/academy`, `/admin/academy/curriculum-library`, `/admin/academy/requirements`, `/admin/academy/competencies`, `/admin/academy/programs/new`, `/admin/academy/programs/[id]`, `/admin/academy/cohorts/new`) pairs a collapsible, `localStorage`-persisted 3-tab Quick-Start Guide (`CurriculumGuideCard`) with portal-positioned, viewport-clamped, hover + tap-to-pin + Escape-accessible `ⓘ` info popovers (`HelpTip`) backed by centralized plain-English copy (`src/lib/academy/help-copy.ts`), so any new admin can author, stack, and freeze V2 curricula without external documentation.
+    - `scripts/seed/academy_v2_draft_programs.py` idempotently seeds the 3 canonical stacked pathways (*Standard Adult Beginner Programme*, *Accelerated Beginner Programme*, and *Level 1 Coach Certification (12 Classes)*) strictly as unpublished **Drafts** (`is_published = False`) so admins review pricing, details, and stacked modules before clicking **Publish**—never mutating existing programmes or admin edits on re-run.
 - **Canonical Docs & Code:**
   - `docs/academy/LEVEL_1_COACH_TRAINING_CURRICULUM.md`
+  - `docs/academy/V2_CURRICULUM_ADMIN_GUIDE.md`
   - `swimbuddz-backend/scripts/seed/academy_curriculum_v2.py`
   - `swimbuddz-backend/scripts/seed/academy_curriculum_v2_blocks.py`
+  - `swimbuddz-backend/scripts/seed/academy_v2_draft_programs.py`
   - `swimbuddz-backend/services/academy_service/services/v2_syllabus.py`
   - `swimbuddz-backend/services/academy_service/routers/programs.py` (`GET /programs/{program_id}/curriculum-v2`)
   - `swimbuddz-backend/services/academy_service/routers/competencies.py` (`GET /competencies/enrollments/{enrollment_id}/v2-plan`)
+  - `swimbuddz-frontend/src/components/ui/HelpTip.tsx`
+  - `swimbuddz-frontend/src/lib/academy/help-copy.ts`
+  - `swimbuddz-frontend/src/components/academy/CurriculumGuideCard.tsx`
   - `swimbuddz-frontend/src/components/academy/V2CurriculumView.tsx`
   - `swimbuddz-frontend/src/components/academy/LearnerV2PlanPanel.tsx`
   - `swimbuddz-frontend/src/app/(public)/academy/programs/[slug]/page.tsx`
   - `swimbuddz-frontend/src/app/(member)/account/academy/programs/[id]/page.tsx`
   - `swimbuddz-frontend/src/app/(member)/account/academy/enrollments/[id]/page.tsx`
+  - `swimbuddz-frontend/src/app/(admin)/admin/academy/page.tsx`
   - `swimbuddz-frontend/src/app/(admin)/admin/academy/curriculum-library/page.tsx`
   - `swimbuddz-frontend/src/app/(admin)/admin/academy/requirements/page.tsx`
+  - `swimbuddz-frontend/src/app/(admin)/admin/academy/competencies/page.tsx`
 
 ---
 

@@ -458,3 +458,33 @@ async def test_get_program_curriculum_v2_endpoint_auth_and_visibility():
                 assert res_draft_admin.status_code == 200
     finally:
         academy_app.dependency_overrides.clear()
+
+
+@pytest.mark.unit
+def test_v2_draft_programs_seed_specs_integrity():
+    from scripts.seed.academy_v2_draft_programs import DRAFT_PROGRAMS
+
+    catalog_module_codes = {item["code"] for item in MODULES}
+    slugs = [item["slug"] for item in DRAFT_PROGRAMS]
+
+    assert len(DRAFT_PROGRAMS) == 3
+    assert len(slugs) == len(set(slugs))
+    assert set(slugs) == {
+        "standard-adult-beginner",
+        "accelerated-beginner",
+        "level-1-coach-certification",
+    }
+
+    for spec in DRAFT_PROGRAMS:
+        # Always created as unpublished drafts for admin review before publishing
+        assert spec["is_published"] is False
+        assert spec["duration_weeks"] > 0
+        assert spec["default_capacity"] > 0
+        assert spec["price_naira"] >= 0
+        assert spec["membership_policy"] in {"open", "active_required", "included"}
+        # Module codes must all exist in the canonical V2 catalog and be unique per stack
+        codes = spec["module_codes"]
+        assert len(codes) >= 3
+        assert len(codes) == len(set(codes))
+        for code in codes:
+            assert code in catalog_module_codes, f"Unknown module code {code}"
