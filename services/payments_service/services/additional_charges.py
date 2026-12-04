@@ -13,6 +13,8 @@ async def calculate_additional_charges(
     payment_method: str,
     subtotal_kobo: int,
 ) -> tuple[list[dict], int]:
+    if subtotal_kobo <= 0:
+        return [], 0
     rows = list(
         (
             await db.execute(
@@ -33,19 +35,37 @@ async def calculate_additional_charges(
     total = 0
     for policy in rows:
         fixed = policy.fixed_amount_kobo
-        if (
-            policy.waive_fixed_below_kobo is not None
-            and subtotal_kobo < policy.waive_fixed_below_kobo
-        ):
-            fixed = 0
         if policy.calculation_mode == "gross_up":
             denominator = 10_000 - policy.rate_basis_points
             if denominator <= 0:
                 continue
-            amount = (
-                ((subtotal_kobo + fixed) * 10_000 + denominator - 1) // denominator
-            ) - subtotal_kobo
+            # Paystack waives the flat fee only when the final charged total
+            # (subtotal + fee) stays strictly below waive_fixed_below_kobo.
+            if (
+                policy.waive_fixed_below_kobo is not None
+                and subtotal_kobo < policy.waive_fixed_below_kobo
+            ):
+                gross_without_fixed = (
+                    subtotal_kobo * 10_000 + denominator - 1
+                ) // denominator
+                if gross_without_fixed < policy.waive_fixed_below_kobo:
+                    fixed = 0
+                    amount = gross_without_fixed - subtotal_kobo
+                else:
+                    amount = (
+                        ((subtotal_kobo + fixed) * 10_000 + denominator - 1)
+                        // denominator
+                    ) - subtotal_kobo
+            else:
+                amount = (
+                    ((subtotal_kobo + fixed) * 10_000 + denominator - 1) // denominator
+                ) - subtotal_kobo
         else:
+            if (
+                policy.waive_fixed_below_kobo is not None
+                and subtotal_kobo < policy.waive_fixed_below_kobo
+            ):
+                fixed = 0
             amount = (
                 (subtotal_kobo * policy.rate_basis_points + 5_000) // 10_000
             ) + fixed

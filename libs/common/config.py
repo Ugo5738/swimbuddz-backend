@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     ADMIN_EMAIL: str = "admin@admin.com"
     PAYMENT_NOTIFICATION_EMAILS: list[str] = ["contactugodaniels@gmail.com"]
     CLUB_REVIEW_NOTIFICATION_EMAILS: list[str] = ["contactugodaniels@gmail.com"]
+    BIRTHDAY_NOTIFICATION_EMAILS: list[str] = ["contactugodaniels@gmail.com"]
     TIMEZONE: str = "Africa/Lagos"
 
     # Database

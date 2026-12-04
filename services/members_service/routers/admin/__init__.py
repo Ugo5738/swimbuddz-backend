@@ -18,11 +18,13 @@ from fastapi import APIRouter
 
 from . import academy as _academy
 from . import approval as _approval
+from . import birthdays as _birthdays
 from . import club as _club
 from . import community as _community
 from . import patch as _patch
 
 router = APIRouter(prefix="/admin/members", tags=["admin-members"])
+router.include_router(_birthdays.router)
 router.include_router(_approval.router)
 router.include_router(_community.router)
 router.include_router(_club.router)

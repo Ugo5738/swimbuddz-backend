@@ -13,6 +13,9 @@ class AdminSessionSettlementResponse(BaseModel):
     status: str
     authorization_url: str | None
     lines: list[dict[str, Any]]
+    subtotal_kobo: int = 0
+    additional_charges: list[dict[str, Any]] = Field(default_factory=list)
+    additional_charges_total_kobo: int = 0
 
 
 class AdminSessionSettlementRequest(BaseModel):

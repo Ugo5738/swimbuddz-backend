@@ -101,8 +101,10 @@ async def apply_session_settlement(payment: Payment) -> None:
         raise HTTPException(
             409, "Only verified NGN receipts can settle session charges"
         )
+    additional_charges_kobo = int(meta.get("additional_charges_total_kobo") or 0)
     if (
-        naira_to_kobo(payment.amount) != settlement["total_kobo"]
+        naira_to_kobo(payment.amount)
+        != settlement["total_kobo"] + additional_charges_kobo
         or sum(line["amount_kobo"] for line in settlement["lines"])
         != settlement["total_kobo"]
     ):
