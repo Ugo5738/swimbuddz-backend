@@ -16,6 +16,15 @@ import pytest
 from sqlalchemy import select
 
 
+@pytest.fixture(autouse=True)
+def _mock_admin_birthday_email(monkeypatch):
+    """Prevent real SMTP/Brevo admin reminder sends unless explicitly patched."""
+    monkeypatch.setattr(
+        "services.communications_service.tasks.birthdays.send_birthday_admin_reminder_email",
+        AsyncMock(return_value=True),
+    )
+
+
 def _patch_db(db_session):
     """Patch get_async_db inside the birthday task to yield our test session.
 
@@ -131,6 +140,11 @@ async def test_adult_with_no_prefs_gets_email_and_in_app_notif(db_session):
             return_value=True,
         ) as send_email,
         patch(
+            "services.communications_service.tasks.birthdays.send_birthday_admin_reminder_email",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as send_admin_email,
+        patch(
             "services.communications_service.tasks.birthdays.dispatch_notification",
             new_callable=AsyncMock,
         ) as dispatch,
@@ -138,6 +152,7 @@ async def test_adult_with_no_prefs_gets_email_and_in_app_notif(db_session):
         await send_daily_birthday_celebrations()
 
     send_email.assert_awaited_once_with(to_email=adult["email"], member_name="Ada")
+    assert send_admin_email.await_count >= 1
 
     # in-app Notification row exists for the adult
     rows = (

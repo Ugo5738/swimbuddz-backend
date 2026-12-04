@@ -1221,6 +1221,57 @@
         ]
       }
     },
+    "/api/v1/admin/members/birthdays": {
+      "get": {
+        "tags": [
+          "admin-members"
+        ],
+        "summary": "Get Admin Birthdays",
+        "description": "Return today's birthdays, upcoming birthdays, and DOB data-quality alerts.",
+        "operationId": "get_admin_birthdays_admin_members_birthdays_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 365,
+              "minimum": 1,
+              "default": 30,
+              "title": "Days"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminBirthdaysOverview"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/admin/members/pending": {
       "get": {
         "tags": [
@@ -30908,6 +30959,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ChargePolicyResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/payments/charges/estimate": {
+      "post": {
+        "tags": [
+          "payment-charges"
+        ],
+        "summary": "Estimate Additional Charges",
+        "description": "Public stateless estimate of active payment-processing charges.\n\nSafe to call from both authenticated and public checkouts (Guest Pass,\nFounding Members, Store, Sessions, Wallet Topup). Also returns what the\nPaystack fee would be on the same cash subtotal so the UI can show a subtle\n\"no processing fee\" bank-transfer hint only when online fees are enabled.",
+        "operationId": "estimate_additional_charges_payments_charges_estimate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChargeEstimateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChargeEstimateResponse"
                 }
               }
             }
@@ -75359,6 +75452,112 @@
         "title": "AdminApproveCoach",
         "description": "Payload for approving a coach application."
       },
+      "AdminBirthdayItem": {
+        "properties": {
+          "member_id": {
+            "type": "string",
+            "title": "Member Id"
+          },
+          "first_name": {
+            "type": "string",
+            "title": "First Name"
+          },
+          "last_name": {
+            "type": "string",
+            "title": "Last Name"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "date_of_birth": {
+            "type": "string",
+            "title": "Date Of Birth"
+          },
+          "age": {
+            "type": "integer",
+            "title": "Age"
+          },
+          "is_adult": {
+            "type": "boolean",
+            "title": "Is Adult"
+          },
+          "days_until": {
+            "type": "integer",
+            "title": "Days Until"
+          },
+          "next_birthday": {
+            "type": "string",
+            "title": "Next Birthday"
+          }
+        },
+        "type": "object",
+        "required": [
+          "member_id",
+          "first_name",
+          "last_name",
+          "email",
+          "date_of_birth",
+          "age",
+          "is_adult",
+          "days_until",
+          "next_birthday"
+        ],
+        "title": "AdminBirthdayItem"
+      },
+      "AdminBirthdaysOverview": {
+        "properties": {
+          "date": {
+            "type": "string",
+            "title": "Date"
+          },
+          "today": {
+            "items": {
+              "$ref": "#/components/schemas/AdminBirthdayItem"
+            },
+            "type": "array",
+            "title": "Today"
+          },
+          "upcoming": {
+            "items": {
+              "$ref": "#/components/schemas/AdminBirthdayItem"
+            },
+            "type": "array",
+            "title": "Upcoming"
+          },
+          "missing_dob_count": {
+            "type": "integer",
+            "title": "Missing Dob Count"
+          },
+          "suspicious_dob": {
+            "items": {
+              "$ref": "#/components/schemas/AdminBirthdayItem"
+            },
+            "type": "array",
+            "title": "Suspicious Dob"
+          },
+          "whatsapp_shoutout_template": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Whatsapp Shoutout Template"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date",
+          "today",
+          "upcoming",
+          "missing_dob_count",
+          "suspicious_dob"
+        ],
+        "title": "AdminBirthdaysOverview"
+      },
       "AdminClubEnrollmentSummary": {
         "properties": {
           "id": {
@@ -111262,6 +111461,24 @@
             },
             "type": "array",
             "title": "Lines"
+          },
+          "subtotal_kobo": {
+            "type": "integer",
+            "title": "Subtotal Kobo",
+            "default": 0
+          },
+          "additional_charges": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Additional Charges"
+          },
+          "additional_charges_total_kobo": {
+            "type": "integer",
+            "title": "Additional Charges Total Kobo",
+            "default": 0
           }
         },
         "type": "object",
@@ -111565,6 +111782,82 @@
           "message"
         ],
         "title": "BookingSwitchMethodResponse"
+      },
+      "ChargeEstimateRequest": {
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/PaymentPurpose"
+          },
+          "payment_method": {
+            "type": "string",
+            "title": "Payment Method",
+            "default": "paystack"
+          },
+          "subtotal_kobo": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Subtotal Kobo"
+          },
+          "bubbles_to_apply": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Bubbles To Apply",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "purpose",
+          "subtotal_kobo"
+        ],
+        "title": "ChargeEstimateRequest"
+      },
+      "ChargeEstimateResponse": {
+        "properties": {
+          "currency": {
+            "type": "string",
+            "title": "Currency",
+            "default": "NGN"
+          },
+          "subtotal_kobo": {
+            "type": "integer",
+            "title": "Subtotal Kobo"
+          },
+          "cash_subtotal_kobo": {
+            "type": "integer",
+            "title": "Cash Subtotal Kobo"
+          },
+          "additional_charges": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Additional Charges"
+          },
+          "additional_charges_total_kobo": {
+            "type": "integer",
+            "title": "Additional Charges Total Kobo"
+          },
+          "total_kobo": {
+            "type": "integer",
+            "title": "Total Kobo"
+          },
+          "paystack_additional_charges_total_kobo": {
+            "type": "integer",
+            "title": "Paystack Additional Charges Total Kobo",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "subtotal_kobo",
+          "cash_subtotal_kobo",
+          "additional_charges",
+          "additional_charges_total_kobo",
+          "total_kobo"
+        ],
+        "title": "ChargeEstimateResponse"
       },
       "ChargePolicyCreate": {
         "properties": {

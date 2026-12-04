@@ -10,7 +10,7 @@ The schemas mirror the decomposed Member model:
 """
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from pydantic import (
@@ -534,6 +534,24 @@ class MemberProfileInput(BaseModel):
     social_other: Optional[str] = None
     show_in_directory: Optional[bool] = None
     interest_tags: Optional[list[str]] = None
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def validate_date_of_birth(cls, value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        dob = value.date()
+        today = date.today()
+        if dob < date(1900, 1, 1):
+            raise ValueError("Date of birth must be on or after 1900-01-01")
+        if dob > today:
+            raise ValueError("Date of birth cannot be in the future")
+        age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        if age < 3:
+            raise ValueError(
+                "Please enter a valid birth year (member must be at least 3 years old)"
+            )
+        return value
 
 
 class MemberEmergencyContactInput(BaseModel):

@@ -771,6 +771,41 @@
 
 ---
 
+## ADR-030: Birthday Celebration Hardening, Admin Birthday Email Alerts & Unified Paystack Fee Pass-Through (3 December 2026)
+- **Status:** Settled & Enforced (Dec 2026; explicitly supersedes Decision #12 in `docs/design/WALLET_SERVICE_DESIGN.md` regarding Paystack fee absorption on Bubble topups)
+- **Context & Why:**
+  - Production verification of the Dec 1, 2026 birthday cron revealed three real gaps: (1) a member had saved `date_of_birth = 2026-12-01` because the onboarding date picker lacked birth-year validation, causing `age = 0 < 18` to silently skip her birthday email; (2) the daily `birthday_admin_reminder` only created in-app notifications for `members.roles` containing `admin` (hitting only the unused `admin@admin.com` account while `contactugodaniels@gmail.com` received no email); and (3) the reminder's `action_url` pointed to `/admin/communications/birthdays`, which did not exist.
+  - Meanwhile, SwimBuddz had absorbed ₦39,244.91 in Paystack fees across 103 settlement batches because `additional_charge_policies` had 0 active rows. Auditing all 14 `PaymentPurpose` flows before activating Paystack fee pass-through exposed four defects: (1) non-product intents (`session_booking`, `session_bundle`, `session_fee`, `ride_share`) ran `calculate_additional_charges` *before* subtracting `bubbles_to_apply` (charging Paystack fees even on 100%-Bubbles payments); (2) `gross_up` checked `waive_fixed_below_kobo` against the pre-fee subtotal instead of the grossed-up Paystack charge (under-collecting ₦100 between ₦2,463 and ₦2,499); (3) admin combined session links (`session_settlements.py`) omitted additional charges; and (4) `ledger_emit.py` credited the full grossed-up `payment.amount` to `bubbles_liability` / `deferred_revenue_*` / `revenue_*`, which would permanently overstate `bubbles_liability` on `wallet_topup` and inflate deferred/recognized revenue.
+  - The owner explicitly directed: (a) add birth-year validation, keep sending branded birthday emails, and email daily admin birthday reminders (including `contactugodaniels@gmail.com`); (b) enable Paystack gross-up pass-through consistently across all payment types including `wallet_topup` (toggleable On/Off in `/admin/payment-charges`); and (c) surface a subtle, unobtrusive UX cue showing that Bank Transfer carries no extra processing fee whenever online payment carries one.
+- **Decision & Non-Negotiable Invariants:**
+  - **Realistic Birth-Date Validation:** Both `MemberProfileInput.date_of_birth` (`members_service`) and member onboarding (`CoreStep.tsx`) reject future dates, dates before `1900-01-01`, and birth dates less than 3 years before today, preventing accidental current-year DOB entries from breaking adult/minor classification and birthday emails.
+  - **Dual-Channel Birthday Celebrations & Admin Email Alerts (`BIRTHDAY_NOTIFICATION_EMAILS`):** The daily `06:00 UTC` (`07:00 WAT`) birthday cron continues emailing adult opt-ins (`send_birthday_email`) and creating in-app `birthday` / `birthday_admin_reminder` notifications, and **additionally** sends a branded **Admin Birthday Reminder Email** (`send_birthday_admin_reminder_email`) to `settings.BIRTHDAY_NOTIFICATION_EMAILS` (default `["contactugodaniels@gmail.com"]`) plus valid non-placeholder admin roster emails (excluding `admin@admin.com`), linking to `/admin/communications/birthdays` (which displays Today's Birthdays with a 1-click WhatsApp shoutout copy, Upcoming 30-day birthdays, and missing/invalid DOBs).
+  - **Never Use Paystack Dashboard "Customer Bears Fees" Toggle:** `payments_service/routers/webhooks.py` strictly verifies `amount_kobo == _to_kobo(payment.amount)`. All fee pass-through must be driven exclusively by SwimBuddz's `AdditionalChargePolicy` (`gross_up`, Nigerian local standard `1.5% + ₦100`, capped at `₦2,000`, `₦100` waived when grossed-up total `< ₦2,500`) so quotes, payment records, webhooks, refunds, and ledger entries agree to the exact kobo.
+  - **Universal Bubbles-Before-Fees Ordering & Gross-Up Boundary Accuracy:** Across **all** checkout flows (`price_product_checkout`, `intent_creation.py`, `charges.py` preview, and `internal.py`), discounts and `bubbles_to_apply` are deducted *before* `calculate_additional_charges()`. Full-Bubbles checkouts (`cash == 0`) always incur `₦0` processing fee. In `gross_up` mode, `waive_fixed_below_kobo` is only applied when the fee-waived grossed-up total remains strictly `< waive_fixed_below_kobo`. Combined admin session links (`session_settlements.py`) apply `calculate_additional_charges` and validate `payment.amount == settlement.total_kobo + additional_charges_total_kobo`.
+  - **Consistent Policy Across All Purposes Including `wallet_topup` + Ledger Fee-Recovery Split:** Supersedes `WALLET_SERVICE_DESIGN.md` Decision #12. `wallet_topup` follows the exact same configurable `AdditionalChargePolicy` pattern for `payment_method="paystack"` (while bank transfer remains ₦0). In `ledger_emit.py` (`build_post_kwargs`), whenever `0 < additional_charges_total_kobo < amount_kobo`, the credit side splits into `CR <purpose account> = amount - fee` (keeping `bubbles_liability`, `deferred_revenue_*`, and `revenue_*` exact) and `CR expense_psp_fees = fee` (contra-expense recovery offsetting Paystack's settlement fee debit).
+  - **Transparent Fee Preview & Subtle Zero-Fee Bank Transfer Cue:** Session Booking, Session Bundles, Unpaid Session Settlement, Store Checkout, Wallet Topup (Member & Coach), Founding Members, Guest Pass, Experiences, and `/checkout` preview and display `"Online payment processing"` before redirecting to Paystack. Whenever online payment carries an active fee (`> 0`), `PaymentMethodChoice` and `/checkout` display a subtle muted footnote indicating bank transfer has no extra processing charge—automatically hiding whenever admin toggles Paystack fees off.
+- **Canonical Docs & Code:**
+  - `docs/design/WALLET_SERVICE_DESIGN.md`
+  - `swimbuddz-backend/docs/CLUB_ONBOARDING_GUEST_PASSES_AND_CHARGES.md`
+  - `swimbuddz-backend/docs/API_ENDPOINTS.md`
+  - `swimbuddz-backend/libs/common/config.py` (`BIRTHDAY_NOTIFICATION_EMAILS`)
+  - `swimbuddz-backend/services/members_service/schemas/member.py`
+  - `swimbuddz-backend/services/members_service/routers/members/admin.py`
+  - `swimbuddz-backend/services/communications_service/tasks/birthdays.py`
+  - `swimbuddz-backend/services/communications_service/templates/birthdays.py`
+  - `swimbuddz-backend/services/payments_service/services/additional_charges.py`
+  - `swimbuddz-backend/services/payments_service/routers/charges.py`
+  - `swimbuddz-backend/services/payments_service/routers/intents/intent_creation.py`
+  - `swimbuddz-backend/services/payments_service/routers/session_settlements.py`
+  - `swimbuddz-backend/services/payments_service/services/session_settlement.py`
+  - `swimbuddz-backend/services/payments_service/services/ledger_emit.py`
+  - `swimbuddz-frontend/src/app/(admin)/admin/communications/birthdays/page.tsx`
+  - `swimbuddz-frontend/src/app/(admin)/admin/payment-charges/page.tsx`
+  - `swimbuddz-frontend/src/components/checkout/PaymentMethodChoice.tsx`
+  - `swimbuddz-frontend/src/lib/paymentCharges.ts`
+
+---
+
 ## Template for Adding New Decisions
 
 Whenever a new product, pricing, accounting, curriculum, or architectural decision is made during a conversation, append a new `ADR-XXX` entry using this structure:

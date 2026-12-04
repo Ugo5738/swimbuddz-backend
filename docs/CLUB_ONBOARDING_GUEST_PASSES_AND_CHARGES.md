@@ -259,11 +259,29 @@ Purpose `*` applies to all payment purposes. A purpose-specific policy and a
 matching `*` policy are cumulative, so do not use overlapping policies unless
 that is intended.
 
-Charges are calculated after discounts, shown separately in previews/checkout,
-and snapshotted into payment metadata. Use a neutral label such as **Online
-payment processing**. A Paystack processing charge is not VAT and must not be
-presented as VAT. Disabling a policy stops it from being applied to new payments;
-historical payment snapshots do not change.
+Charges are calculated after discounts and Bubbles against the remaining cash
+submitted to the provider (full-Bubbles or zero-cash checkouts always carry ₦0
+processing fee), shown separately in previews/checkout, and snapshotted into
+payment metadata. In `gross_up` mode, `waive_fixed_below_kobo` only waives the
+fixed charge when the fee-waived grossed-up total remains strictly below the
+threshold so provider thresholds (e.g. Paystack's ₦2,500 flat-fee cutoff) are
+never under-collected. Use a neutral label such as **Online payment
+processing**. A Paystack processing charge is not VAT and must not be
+presented as VAT. Disabling a policy stops it from being applied to new
+payments; historical payment snapshots do not change. When a payment includes
+`additional_charges_total_kobo`, `ledger_emit.py` splits the credit side into
+the exact commercial/liability account (`amount - fee`) plus a contra-expense
+credit to `expense_psp_fees` (`fee`) so `bubbles_liability` and deferred/earned
+revenues are never overstated (`ADR-030`).
+
+All Paystack checkout surfaces (product checkout, sessions, session bundles,
+unpaid session settlement, store checkout, wallet topup, guest pass,
+experiences, and founding members) preview active processing charges before
+opening Paystack and show a subtle bank-transfer zero-fee cue whenever online
+payment carries an active charge. Combined admin session settlement links also
+apply active `session_bundle` Paystack policies. Never enable Paystack's own
+dashboard "Customer bears fees" toggle, which breaks strict webhook amount
+verification.
 
 ### Product checkout discounts and Bubbles (September 2026)
 

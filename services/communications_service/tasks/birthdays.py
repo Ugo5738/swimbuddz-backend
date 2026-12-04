@@ -10,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from libs.common.config import get_settings
 from libs.common.logging import get_logger
 from libs.common.service_client import (
     dispatch_notification,
@@ -18,13 +19,37 @@ from libs.common.service_client import (
 )
 from libs.db.session import get_async_db
 from services.communications_service.models import Notification, NotificationPreferences
-from services.communications_service.templates.birthdays import send_birthday_email
+from services.communications_service.templates.birthdays import (
+    send_birthday_admin_reminder_email,
+    send_birthday_email,
+)
 
 logger = get_logger(__name__)
 
 # Cutoff for sending the celebratory email directly to the member.
 # Under-18s are still listed in the admin's WhatsApp reminder.
 ADULT_CUTOFF_AGE = 18
+_PLACEHOLDER_ADMIN_EMAILS = {"admin@admin.com", "noreply@swimbuddz.com"}
+
+
+def _resolve_admin_reminder_emails(admins: list[dict]) -> list[str]:
+    """Combine configured operational recipients and non-placeholder admin emails."""
+    settings = get_settings()
+    seen: set[str] = set()
+    recipients: list[str] = []
+
+    candidates = list(settings.BIRTHDAY_NOTIFICATION_EMAILS or []) + [
+        a.get("email", "") for a in admins
+    ]
+    for raw in candidates:
+        email = (raw or "").strip()
+        lowered = email.lower()
+        if not email or "@" not in email or lowered in _PLACEHOLDER_ADMIN_EMAILS:
+            continue
+        if lowered not in seen:
+            seen.add(lowered)
+            recipients.append(email)
+    return recipients
 
 
 async def send_daily_birthday_celebrations() -> None:
@@ -122,11 +147,33 @@ async def send_daily_birthday_celebrations() -> None:
                     calling_service="communications",
                 )
 
+            # Branded admin reminder emails (e.g. contactugodaniels@gmail.com +
+            # active non-placeholder admin roster emails) so daily birthdays are
+            # never missed even when nobody checks the in-app admin bell.
+            admin_emails = _resolve_admin_reminder_emails(admins)
+            admin_emails_sent = 0
+            for admin_email in admin_emails:
+                try:
+                    sent = await send_birthday_admin_reminder_email(
+                        to_email=admin_email,
+                        birthday_members=members,
+                        celebrated_member_ids=celebrated_member_ids,
+                    )
+                    if sent:
+                        admin_emails_sent += 1
+                except Exception:
+                    logger.exception(
+                        "Failed to send admin birthday reminder email to %s",
+                        admin_email,
+                    )
+
             logger.info(
-                "Birthday cron: %d total, %d emails sent, %d admin recipients",
+                "Birthday cron: %d total, %d member emails sent, %d admin in-app recipients, %d/%d admin emails sent",
                 len(members),
                 sent_emails,
                 len(admins),
+                admin_emails_sent,
+                len(admin_emails),
             )
 
         except Exception:
