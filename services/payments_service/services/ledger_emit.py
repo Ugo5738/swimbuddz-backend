@@ -127,16 +127,61 @@ def build_post_kwargs(payment: Payment) -> dict | None:
         "payment_reference": payment.reference,
         "purpose": payment.purpose.value,
     }
+    meta = payment.payment_metadata or {}
+    quote_meta = (
+        meta.get("checkout_quote")
+        if isinstance(meta.get("checkout_quote"), dict)
+        else {}
+    )
+    raw_fee = meta.get("additional_charges_total_kobo")
+    if raw_fee is None:
+        raw_fee = quote_meta.get("additional_charges_total_kobo")
+    processing_fee_kobo = int(raw_fee or 0)
+    if processing_fee_kobo < 0 or processing_fee_kobo >= amount:
+        processing_fee_kobo = 0
+    purpose_credit_kobo = amount - processing_fee_kobo
+
     # Club: pass the member's selected term so revenue recognition spans the
     # exact membership window. payment_metadata["months"] (3/6/12) is set at
     # intent creation from the quarterly/6mo/annual choice; convert months->days
     # the same way members_service computes club_paid_until (via relativedelta).
     if credit_ref == "deferred_revenue_club":
-        months = int((payment.payment_metadata or {}).get("months") or 0)
+        months = int(meta.get("months") or 0)
         if months > 0:
             metadata["recognition_days"] = (
                 entry_date + relativedelta(months=months) - entry_date
             ).days
+
+    lines = [
+        {
+            "account_ref": debit_ref,
+            "debit": amount,
+            "currency": currency,
+            "external_ref": payment.reference,
+            "member_ref": payment.member_auth_id,
+        },
+        {
+            "account_ref": credit_ref,
+            "credit": purpose_credit_kobo,
+            "currency": currency,
+            "external_ref": payment.reference,
+            "member_ref": payment.member_auth_id,
+            "dimension_1": domain,
+            "description": f"{payment.purpose.value} payment",
+        },
+    ]
+    if processing_fee_kobo > 0:
+        lines.append(
+            {
+                "account_ref": "expense_psp_fees",
+                "credit": processing_fee_kobo,
+                "currency": currency,
+                "external_ref": payment.reference,
+                "member_ref": payment.member_auth_id,
+                "dimension_1": domain,
+                "description": "Online payment processing fee recovery",
+            }
+        )
     return {
         "entry_date": entry_date.isoformat(),
         "description": f"Payment {payment.reference} — {payment.purpose.value}",
@@ -145,24 +190,7 @@ def build_post_kwargs(payment: Payment) -> dict | None:
         "source_id": payment.reference,
         "org_id": settings.LEDGER_DEFAULT_ORG_ID or None,
         "metadata": metadata,
-        "lines": [
-            {
-                "account_ref": debit_ref,
-                "debit": amount,
-                "currency": currency,
-                "external_ref": payment.reference,
-                "member_ref": payment.member_auth_id,
-            },
-            {
-                "account_ref": credit_ref,
-                "credit": amount,
-                "currency": currency,
-                "external_ref": payment.reference,
-                "member_ref": payment.member_auth_id,
-                "dimension_1": domain,
-                "description": f"{payment.purpose.value} payment",
-            },
-        ],
+        "lines": lines,
     }
 
 

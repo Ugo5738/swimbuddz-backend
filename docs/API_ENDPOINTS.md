@@ -473,9 +473,10 @@ A scheduled ARQ task on the communications worker fires daily at 06:00 UTC (07:0
 
 1. Sends a branded birthday email to each adult (≥18) who has not opted out via `email_birthday` on their notification preferences.
 2. Creates an in-app `Notification` row (`type="birthday"`, `category="announcements"`) for each emailed member.
-3. Dispatches a single `birthday_admin_reminder` notification to all admin-flavoured roles (via `GET /internal/members/admins`) listing **everyone** with a birthday today (including minors) so a human can post the WhatsApp shoutout.
+3. Dispatches a single `birthday_admin_reminder` in-app notification to all admin-flavoured roles (via `GET /internal/members/admins`) listing **everyone** with a birthday today (including minors), linking to `/admin/communications/birthdays`.
+4. Sends a branded **Admin Birthday Reminder Email** (`send_birthday_admin_reminder_email`) to `BIRTHDAY_NOTIFICATION_EMAILS` (default `["contactugodaniels@gmail.com"]`) plus valid non-placeholder admin member emails (excluding `admin@admin.com`) with a ready-to-copy WhatsApp shoutout snippet and direct link to `/admin/communications/birthdays` (`ADR-030`).
 
-The opt-out lives on `notification_preferences.email_birthday` (boolean, default `true`); members toggle it on the **Notification Settings** page.
+The opt-out lives on `notification_preferences.email_birthday` (boolean, default `true`); members toggle it on the **Notification Settings** page. Member profile birth dates are validated on both frontend and backend (`1900-01-01` through `today - 3 years`) so accidental current-year entries cannot silently skip adult birthday emails. Admins can view today's and upcoming 30-day birthdays via `GET /api/v1/admin/members/birthdays` and `/admin/communications/birthdays`.
 
 ---
 

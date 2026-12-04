@@ -1470,31 +1470,11 @@ async def create_payment_intent(
                 "discount_applies_to_component": applies_to_component,
             }
 
-    # Additional charges are calculated after discounts against the amount the
-    # provider will process. Policies are optional and independently scoped by
-    # payment purpose and method; inactive/missing policies add nothing.
+    # Bubbles are deducted BEFORE additional processing charges across ALL
+    # intents so full-Bubbles checkouts carry ₦0 provider fee and partial splits
+    # compute processing charges strictly on the remaining cash due (ADR-030).
     subtotal_amount = amount
-    charge_lines, charge_total_kobo = (
-        (
-            checkout_quote["additional_charges"],
-            checkout_quote["additional_charges_total_kobo"],
-        )
-        if checkout_quote is not None
-        else await calculate_additional_charges(
-            db,
-            purpose=payload.purpose,
-            payment_method=payload.payment_method,
-            subtotal_kobo=naira_to_kobo(subtotal_amount),
-        )
-    )
-    if charge_total_kobo:
-        amount = subtotal_amount + kobo_to_naira(charge_total_kobo)
-        payment_metadata = {
-            **payment_metadata,
-            "subtotal_kobo": naira_to_kobo(subtotal_amount),
-            "additional_charges": charge_lines,
-            "additional_charges_total_kobo": charge_total_kobo,
-        }
+    net_amount_kobo = naira_to_kobo(subtotal_amount)
 
     bubbles_purposes = {
         *PRODUCT_PURPOSES,
@@ -1516,6 +1496,7 @@ async def create_payment_intent(
             logger.exception("Failed to release wallet hold %s", wallet_hold_id)
         wallet_hold_id = None
 
+    cash_subtotal_kobo = net_amount_kobo
     if bubbles_to_apply_val > 0:
         if payload.purpose not in bubbles_purposes:
             await release_active_bundle_reservation()
@@ -1530,11 +1511,10 @@ async def create_payment_intent(
                 detail="Bubbles can only be combined with online payment",
             )
 
-        amount_kobo = naira_to_kobo(amount)
         maximum_bubbles = (
             checkout_quote["maximum_bubbles"]
             if checkout_quote is not None
-            else amount_kobo // KOBO_PER_BUBBLE
+            else net_amount_kobo // KOBO_PER_BUBBLE
         )
         if bubbles_to_apply_val > maximum_bubbles:
             await release_active_bundle_reservation()
@@ -1571,12 +1551,48 @@ async def create_payment_intent(
                 detail=detail,
             ) from exc
         wallet_hold_id = str(hold["id"])
-        amount = kobo_to_naira(amount_kobo - (bubbles_to_apply_val * KOBO_PER_BUBBLE))
+        cash_subtotal_kobo = net_amount_kobo - (bubbles_to_apply_val * KOBO_PER_BUBBLE)
         payment_metadata = {
             **payment_metadata,
             "bubbles_to_apply": bubbles_to_apply_val,
             "bubbles_value_ngn": bubbles_to_naira(bubbles_to_apply_val),
             "wallet_hold_id": wallet_hold_id,
+        }
+
+    # Additional charges are calculated after discounts and Bubbles against the
+    # remaining cash the provider will process. Policies are optional and
+    # independently scoped by payment purpose and method; inactive/missing
+    # policies or zero-cash checkouts add nothing.
+    try:
+        charge_lines, charge_total_kobo = (
+            (
+                checkout_quote["additional_charges"],
+                checkout_quote["additional_charges_total_kobo"],
+            )
+            if checkout_quote is not None
+            else (
+                await calculate_additional_charges(
+                    db,
+                    purpose=payload.purpose,
+                    payment_method=payload.payment_method,
+                    subtotal_kobo=cash_subtotal_kobo,
+                )
+                if cash_subtotal_kobo > 0
+                else ([], 0)
+            )
+        )
+    except Exception:
+        await release_active_wallet_hold()
+        await release_active_bundle_reservation()
+        raise
+
+    amount = kobo_to_naira(cash_subtotal_kobo + charge_total_kobo)
+    if charge_total_kobo:
+        payment_metadata = {
+            **payment_metadata,
+            "subtotal_kobo": cash_subtotal_kobo,
+            "additional_charges": charge_lines,
+            "additional_charges_total_kobo": charge_total_kobo,
         }
 
     if payload.purpose == PaymentPurpose.CLUB and payload.club_application_id:

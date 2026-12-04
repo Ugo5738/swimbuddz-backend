@@ -19,6 +19,9 @@ from services.payments_service.schemas.session_settlement import (
     AdminSessionSettlementRequest,
     AdminSessionSettlementResponse,
 )
+from services.payments_service.services.additional_charges import (
+    calculate_additional_charges,
+)
 from services.payments_service.services.booking_payment_attempts import (
     booking_payments,
     blocks_new_attempt,
@@ -129,13 +132,20 @@ async def create_session_settlement(
         for line in quote["lines"]:
             if line["kind"] == "booking":
                 line["name"] = member_name
+        charge_lines, charge_total_kobo = await calculate_additional_charges(
+            db,
+            purpose=PaymentPurpose.SESSION_BUNDLE,
+            payment_method="paystack",
+            subtotal_kobo=quote["total_kobo"],
+        )
+        total_with_charges_kobo = quote["total_kobo"] + charge_total_kobo
         payment = Payment(
             id=uuid.uuid4(),
             reference=reference,
             member_auth_id=payload.member_auth_id,
             payer_email=member["email"],
             purpose=PaymentPurpose.SESSION_BUNDLE,
-            amount=quote["total_kobo"] / 100,
+            amount=total_with_charges_kobo / 100,
             currency="NGN",
             status=PaymentStatus.PENDING,
             payment_method="paystack",
@@ -147,6 +157,9 @@ async def create_session_settlement(
                     dict.fromkeys(line["session_id"] for line in quote["lines"])
                 ),
                 "session_count": len({line["session_id"] for line in quote["lines"]}),
+                "subtotal_kobo": quote["total_kobo"],
+                "additional_charges": charge_lines,
+                "additional_charges_total_kobo": charge_total_kobo,
                 METADATA_KEY: {
                     "version": 1,
                     "total_kobo": quote["total_kobo"],
@@ -162,11 +175,19 @@ async def create_session_settlement(
         db.add(payment)
         await db.commit()
     url = await initialize_checkout(db, payment, _initialize_paystack)
+    meta = payment.payment_metadata or {}
     return {
         "reference": payment.reference,
         "amount": payment.amount,
         "currency": payment.currency,
         "status": payment.status.value,
         "authorization_url": url,
-        "lines": payment.payment_metadata[METADATA_KEY]["lines"],
+        "lines": meta[METADATA_KEY]["lines"],
+        "subtotal_kobo": int(
+            meta.get("subtotal_kobo", meta[METADATA_KEY]["total_kobo"])
+        ),
+        "additional_charges": meta.get("additional_charges") or [],
+        "additional_charges_total_kobo": int(
+            meta.get("additional_charges_total_kobo") or 0
+        ),
     }

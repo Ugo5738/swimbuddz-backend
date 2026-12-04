@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from libs.auth.dependencies import _service_role_jwt, get_current_user, require_admin
 from libs.auth.models import AuthUser
 from libs.common.config import get_settings
+from libs.common.currency import KOBO_PER_BUBBLE
 from libs.db.session import get_async_db
 from services.payments_service.models import AdditionalChargePolicy, PaymentPurpose
 from services.payments_service.services.additional_charges import (
@@ -207,6 +208,74 @@ async def update_charge_policy(
     return policy
 
 
+class ChargeEstimateRequest(BaseModel):
+    purpose: PaymentPurpose
+    payment_method: str = "paystack"
+    subtotal_kobo: int = Field(..., ge=0)
+    bubbles_to_apply: int = Field(default=0, ge=0)
+
+
+class ChargeEstimateResponse(BaseModel):
+    currency: str = "NGN"
+    subtotal_kobo: int
+    cash_subtotal_kobo: int
+    additional_charges: list[dict]
+    additional_charges_total_kobo: int
+    total_kobo: int
+    paystack_additional_charges_total_kobo: int = 0
+
+
+@router.post("/estimate", response_model=ChargeEstimateResponse)
+async def estimate_additional_charges(
+    body: ChargeEstimateRequest,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Public stateless estimate of active payment-processing charges.
+
+    Safe to call from both authenticated and public checkouts (Guest Pass,
+    Founding Members, Store, Sessions, Wallet Topup). Also returns what the
+    Paystack fee would be on the same cash subtotal so the UI can show a subtle
+    "no processing fee" bank-transfer hint only when online fees are enabled.
+    """
+    maximum_bubbles = body.subtotal_kobo // KOBO_PER_BUBBLE
+    applied_bubbles = (
+        min(body.bubbles_to_apply, maximum_bubbles)
+        if body.payment_method == "paystack"
+        else 0
+    )
+    cash_kobo = max(0, body.subtotal_kobo - applied_bubbles * KOBO_PER_BUBBLE)
+    lines, charge_total = (
+        await calculate_additional_charges(
+            db,
+            purpose=body.purpose,
+            payment_method=body.payment_method,
+            subtotal_kobo=cash_kobo,
+        )
+        if cash_kobo > 0
+        else ([], 0)
+    )
+    if body.payment_method == "paystack":
+        paystack_fee_kobo = charge_total
+    elif body.subtotal_kobo > 0:
+        _, paystack_fee_kobo = await calculate_additional_charges(
+            db,
+            purpose=body.purpose,
+            payment_method="paystack",
+            subtotal_kobo=body.subtotal_kobo,
+        )
+    else:
+        paystack_fee_kobo = 0
+
+    return ChargeEstimateResponse(
+        subtotal_kobo=body.subtotal_kobo,
+        cash_subtotal_kobo=cash_kobo,
+        additional_charges=lines,
+        additional_charges_total_kobo=charge_total,
+        total_kobo=cash_kobo + charge_total,
+        paystack_additional_charges_total_kobo=paystack_fee_kobo,
+    )
+
+
 @router.post("/preview", response_model=ChargePreviewResponse)
 async def preview_additional_charges(
     body: ChargePreviewRequest,
@@ -302,17 +371,32 @@ async def preview_additional_charges(
             bubbles_to_apply=body.bubbles_to_apply,
         )
         return ChargePreviewResponse(currency=currency, components=components, **quote)
-    lines, charge_total = await calculate_additional_charges(
-        db,
-        purpose=body.purpose,
-        payment_method=body.payment_method,
-        subtotal_kobo=subtotal_kobo,
+    maximum_bubbles = subtotal_kobo // KOBO_PER_BUBBLE if currency == "NGN" else 0
+    applied_bubbles = (
+        min(body.bubbles_to_apply, maximum_bubbles)
+        if body.payment_method == "paystack"
+        else 0
+    )
+    cash_kobo = max(0, subtotal_kobo - applied_bubbles * KOBO_PER_BUBBLE)
+    lines, charge_total = (
+        await calculate_additional_charges(
+            db,
+            purpose=body.purpose,
+            payment_method=body.payment_method,
+            subtotal_kobo=cash_kobo,
+        )
+        if cash_kobo > 0
+        else ([], 0)
     )
     return ChargePreviewResponse(
         currency=currency,
         subtotal_kobo=subtotal_kobo,
+        net_subtotal_kobo=subtotal_kobo,
+        bubbles_to_apply=applied_bubbles,
+        bubbles_value_kobo=applied_bubbles * KOBO_PER_BUBBLE,
+        maximum_bubbles=maximum_bubbles,
         additional_charges=lines,
         additional_charges_total_kobo=charge_total,
-        total_kobo=subtotal_kobo + charge_total,
+        total_kobo=cash_kobo + charge_total,
         components=components,
     )
